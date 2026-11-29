@@ -882,5 +882,9 @@ class ViewportController(QObject):
 
         self.load_window(at_line=top_line, force_reload=True)
         # Ponieważ okno zaczyna się dokładnie w miejscu widocznej wcześniej linii,
-        # suwak wewnątrz nowo utworzonego widoku powinien być na samej górze.
-        scrollbar.setValue(0)
+        # ustawiamy suwak na górze (lub na dole, jeśli aktywny jest tryb Follow).
+        self.tab.ignore_scroll_events = True
+        try:
+            scrollbar.setValue(scrollbar.maximum() if self.tab.follow_active else 0)
+        finally:
+            self.tab.ignore_scroll_events = False

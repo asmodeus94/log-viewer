@@ -101,17 +101,18 @@ class FilterController(QObject):
             QMessageBox.information(self.tab.main_window, self.tab.t("app_title"), self.tab.t("msg_no_file"))
             return False
 
-        self.tab.filter_engine = FilterEngine(file_path, indexer)
+        engine = FilterEngine(file_path, indexer)
+        self.tab.filter_engine = engine
         self.tab.filter_active = True
         self.tab.filter_results = Bitset(0)
 
-        self.tab.filter_thread = QThread()
-        self.tab.filter_worker = FilterWorker(
-            self.tab.filter_engine, pattern, use_regex, case, negate, context_after=context_after
-        )
+        thread = QThread()
+        worker = FilterWorker(engine, pattern, use_regex, case, negate, context_after=context_after)
+        self.tab.filter_thread = thread
+        self.tab.filter_worker = worker
         self.tab.start_filter_worker_thread(
-            self.tab.filter_thread,
-            self.tab.filter_worker,
+            thread,
+            worker,
             self.on_filter_progress,
             self.on_filter_done,
         )

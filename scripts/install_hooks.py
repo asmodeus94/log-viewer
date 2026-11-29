@@ -58,7 +58,7 @@ exit 0
     try:
         current_mode = pre_commit_file.stat().st_mode
         pre_commit_file.chmod(current_mode | 0o755)
-    except Exception:
+    except OSError:
         pass
 
     print(f"Successfully installed Git pre-commit hook in: {pre_commit_file}")

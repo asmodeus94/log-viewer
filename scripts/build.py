@@ -83,14 +83,13 @@ def convert_icon(repo_root: Path, target_format: str) -> Path | None:
             )
         print(f"Successfully generated: {icon_out_path}")
         return icon_out_path
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print(f"Error during icon conversion: {e}")
         return None
 
 
 def check_upx_available() -> bool:
     """Sprawdza, czy kompresor UPX jest dostępny w ścieżce systemowej."""
-    # noinspection PyDeprecation
     upx_path = shutil.which("upx")
     if upx_path:
         print(f">>> Detected UPX: {upx_path} (binary compression active)")
@@ -110,7 +109,6 @@ def create_macos_archive(dist_dir: Path, app_name: str) -> Path | None:
 
     # Używamy natywnego ditto na macOS dla zachowania uprawnień i symlinków Mach-O,
     # a jako fallback modułu zipfile
-    # noinspection PyDeprecation
     if shutil.which("ditto"):
         cmd = ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_path), str(zip_path)]
         res = subprocess.run(cmd, check=False)
@@ -124,7 +122,7 @@ def create_macos_archive(dist_dir: Path, app_name: str) -> Path | None:
                     arcname = file_p.relative_to(dist_dir)
                     zf.write(file_p, arcname)
         return zip_path
-    except Exception as e:
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
         print(f"Warning: Could not create zip archive: {e}")
         return None
 

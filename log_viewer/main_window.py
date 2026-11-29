@@ -42,6 +42,7 @@ from .helpers import (
     MAX_DISPLAY_LINE_LENGTH,
     MAX_DISPLAY_LINES,
     OPEN_FILETYPES,
+    SINGLE_BYTE_LF_ENCODINGS,
     SUPPORTED_ENCODINGS,
     THEME_DARK,
     THEME_LIGHT,
@@ -1106,7 +1107,7 @@ class LogViewerWindow(QMainWindow):
             getattr(self, "_action_reload", None),
         ]
         for w in toolbar_widgets:
-            if w is not None:
+            if isinstance(w, (QWidget, QAction)):
                 w.setEnabled(has_tabs)
 
     @property
@@ -1248,15 +1249,28 @@ class LogViewerWindow(QMainWindow):
             tab.cmd_toggle_follow()
 
     def cmd_set_encoding(self, encoding: str) -> None:
-        """Zmienia globalne kodowanie znaków i reindeksuje wszystkie otwarte karty."""
+        """Zmienia globalne kodowanie znaków i odświeża wszystkie otwarte karty bez zbędnej reindeksacji."""
         if encoding == self.encoding:
             return
         self.encoding = encoding
         self.config.set("encoding", encoding)
         for i in range(self.tabs.count()):
             tab = self.tabs.widget(i)
-            if isinstance(tab, LogTab) and tab.file_path and tab.indexer:
-                saved_line = tab.current_file_line()
+            if not isinstance(tab, LogTab) or not tab.file_path or not tab.indexer:
+                continue
+            saved_line = tab.current_file_line()
+            if encoding in SINGLE_BYTE_LF_ENCODINGS and tab.indexer.encoding in SINGLE_BYTE_LF_ENCODINGS:
+                tab.file_controller.stop_encoding_dependent_threads()
+                tab.indexer.set_encoding(encoding)
+                if tab.filter_active and tab.filter_pattern:
+                    tab.filter_controller.reapply_filter(saved_line=saved_line)
+                if tab.search_model is not None:
+                    if tab.search_pattern and not tab.search_pattern.isascii():
+                        tab.search_controller.reset_search_results(clear_pattern=False)
+                    else:
+                        tab.search_model.invalidate_cache_and_notify()
+                tab.reload_current_view()
+            else:
                 tab.file_controller.stop_background_threads()
                 tab.start_reindex(saved_line)
 

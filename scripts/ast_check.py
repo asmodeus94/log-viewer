@@ -98,7 +98,7 @@ def check_duplicated_code(files: list[Path], repo_root: Path) -> list[str]:
                 loc = (rel, s0.lineno, end_line, w)
                 _record_dup(seen_exact, "\n".join(exact_norms[i : i + length]), loc, lines, raw_dups)
 
-                if w >= 85 and lines >= 10 and any(cfs[i : i + length]):
+                if w >= 65 and lines >= 7 and any(cfs[i : i + length]):
                     _record_dup(seen_anon, "\n".join(anon_norms[i : i + length]), loc, lines, raw_dups)
 
     # Odfiltruj podprzedziały zawierające się w większych duplikatach
@@ -354,21 +354,22 @@ def _has_isinstance_narrowing(scope_nodes: list[ast.AST], var_name: str) -> bool
     )
 
 
-def _is_self_attr_expr(node: ast.AST, attr_name: str) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-        and node.attr == attr_name
-    )
+def _is_self_attr_path(node: ast.AST, attr_path: tuple[str, ...]) -> bool:
+    """Sprawdza, czy węzeł AST reprezentuje ścieżkę atrybutów zaczynającą się od `self` (np. `self.a` lub `self.tab.a`)."""
+    cur: ast.AST = node
+    for part in reversed(attr_path):
+        if not (isinstance(cur, ast.Attribute) and cur.attr == part):
+            return False
+        cur = cur.value
+    return isinstance(cur, ast.Name) and cur.id == "self"
 
 
-def _has_self_attr_narrowing(scope_nodes: list[ast.AST], attr_name: str) -> bool:
-    """Sprawdza, czy w danym zakresie występuje zawężenie typu dla `self.<attr>` (np. `if self.attr:` lub `if self.attr is not None:`)."""
+def _has_self_attr_path_narrowing(scope_nodes: list[ast.AST], attr_path: tuple[str, ...], min_lineno: int = 0) -> bool:
+    """Sprawdza, czy po `min_lineno` występuje zawężenie typu dla ścieżki `self.<...>` (np. `if` / `assert`)."""
     for n in scope_nodes:
-        if isinstance(n, (ast.If, ast.Assert)):
+        if isinstance(n, (ast.If, ast.Assert)) and n.lineno >= min_lineno:
             for test_sub in ast.walk(n.test):
-                if _is_self_attr_expr(test_sub, attr_name):
+                if _is_self_attr_path(test_sub, attr_path):
                     return True
     return False
 
@@ -396,7 +397,96 @@ def _collect_optional_self_attrs(cls: ast.ClassDef) -> dict[str, int]:
     return opt_attrs
 
 
+def _collect_project_optional_attrs(files: list[Path], repo_root: Path) -> dict[str, dict[str, int]]:
+    """Zbiera opcjonalne atrybuty `T | None` wszystkich klas z podanych plików (oraz log_viewer przy pojedynczym pliku)."""
+    scan_files: list[Path] = list(files)
+    if len(files) == 1:
+        lv_dir = repo_root / "log_viewer"
+        if lv_dir.is_dir():
+            known = {p.resolve() for p in scan_files}
+            for cand in sorted(lv_dir.rglob("*.py")):
+                if not cand.name.startswith("ui_") and cand.resolve() not in known:
+                    scan_files.append(cand)
+
+    class_opt_attrs: dict[str, dict[str, int]] = {}
+    for p in scan_files:
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        except (OSError, SyntaxError):
+            continue
+        for cls in ast.walk(tree):
+            if isinstance(cls, ast.ClassDef):
+                opt = _collect_optional_self_attrs(cls)
+                if opt:
+                    class_opt_attrs[cls.name] = opt
+    return class_opt_attrs
+
+
+def _collect_self_field_types(cls: ast.ClassDef, known_classes: set[str]) -> dict[str, str]:
+    """Mapuje pola `self.<field>` na nazwy klas z repozytorium (np. `self.tab` -> `'LogTab'`)."""
+    field_types: dict[str, str] = {}
+    for item in cls.body:
+        if (
+            isinstance(item, ast.AnnAssign)
+            and isinstance(item.target, ast.Name)
+            and isinstance(item.annotation, ast.Name)
+            and item.annotation.id in known_classes
+        ):
+            field_types[item.target.id] = item.annotation.id
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "__init__":
+            param_types: dict[str, str] = {}
+            for arg in item.args.posonlyargs + item.args.args + item.args.kwonlyargs:
+                if isinstance(arg.annotation, ast.Name) and arg.annotation.id in known_classes:
+                    param_types[arg.arg] = arg.annotation.id
+            for sub in _walk_same_scope(item.body):
+                if (
+                    isinstance(sub, ast.AnnAssign)
+                    and isinstance(sub.target, ast.Attribute)
+                    and isinstance(sub.target.value, ast.Name)
+                    and sub.target.value.id == "self"
+                    and isinstance(sub.annotation, ast.Name)
+                    and sub.annotation.id in known_classes
+                ):
+                    field_types[sub.target.attr] = sub.annotation.id
+                elif isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Name) and sub.value.id in param_types:
+                    for t in sub.targets:
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            field_types[t.attr] = param_types[sub.value.id]
+    return field_types
+
+
 _SAFE_OPTIONAL_CALLS = frozenset({"isinstance", "getattr", "setattr", "hasattr", "id", "print", "bool", "repr", "str"})
+
+
+def _contains_getattr_none(node: ast.AST | None) -> bool:
+    """Sprawdza, czy wyrażenie (np. lista lub krotka) zawiera wywołanie `getattr(..., ..., None)`."""
+    if node is None:
+        return False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_is_getattr_none_call(elt) for elt in node.elts)
+    return False
+
+
+def _annotation_contains_any(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    return any(_is_any_annotation(sub) for sub in ast.walk(node))
+
+
+def _is_tuple_list_isinstance(test: ast.AST, var_name: str) -> bool:
+    if not (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and test.func.id == "isinstance"
+        and len(test.args) == 2
+        and _is_named_expr(test.args[0], var_name)
+    ):
+        return False
+    cls_arg = test.args[1]
+    if isinstance(cls_arg, ast.Tuple):
+        names = {e.id for e in cls_arg.elts if isinstance(e, ast.Name)}
+        return "tuple" in names and "list" in names
+    return False
 
 
 def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
@@ -406,12 +496,21 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
     1. Parametry o sygnaturze `param: Any = None` używane w ciele funkcji — IntelliJ wnioskuje typ `Any | None`.
     2. Zmienne lokalne `x: Any = None` lub `x = getattr(..., None)` bez `isinstance(x, ...)`, na których
        wykonywane jest `len(x)`, indeksowanie `x[...]` lub wywołanie metody `x.method()` po ponownym przypisaniu.
-    3. Przypisania do atrybutów `x.attr = ...` na zmiennych zadeklarowanych jako generyczny `QObject`, `QWidget` lub `object`.
-    4. Wywołania `Signal("qint64")` ze stałymi znakowymi zamiast typów Pythona (np. `Signal(int)`).
-    5. Przekazywanie atrybutu `self.<attr>` zadeklarowanego jako `T | None` bezpośrednio jako argument wywołania
-       po przypisaniu `self.<attr> = ...` (IntelliJ nie zawęża typu `self.<attr>` bez zmiennej lokalnej lub `if`).
+    3. Kolekcje zbudowane z `getattr(..., None)` (np. `[getattr(self, ..., None), ...]`) iterowane w pętli
+       bez jawnego `isinstance(item, ...)` ani konkretnej adnotacji typu kolekcji.
+    4. Zmienne przypisane z wywołania metody pobranej przez `getattr(..., None)` i użyte w iteracji (`for ... in res`)
+       bez wcześniejszego zawężenia `isinstance(res, ...)`.
+    5. Indeksowanie `e[idx]` (także z rzutowaniem `int(e[idx])`) bezpośrednio przekazywane do `.append(...)`
+       po `isinstance(e, (tuple, list))` na elemencie z parametru `Sequence[Any]` / `Iterable[Any]`.
+    6. Przypisania do atrybutów `x.attr = ...` na zmiennych zadeklarowanych jako generyczny `QObject`, `QWidget` lub `object`.
+    7. Wywołania `Signal("qint64")` ze stałymi znakowymi zamiast typów Pythona (np. `Signal(int)`).
+    8. Przekazywanie atrybutu `self.<attr>` lub `self.<field>.<attr>` zadeklarowanego jako `T | None` bezpośrednio
+       jako argument wywołania po przypisaniu (IntelliJ nie zawęża typu bez zmiennej lokalnej lub `if`).
+    9. Dostęp do atrybutu na wyrażeniu indeksowanym `x[idx].attr` po `isinstance(x[idx], ...)`.
     """
     issues: list[str] = []
+    project_opt_attrs = _collect_project_optional_attrs(files, repo_root)
+    known_opt_classes = set(project_opt_attrs.keys())
 
     for p in files:
         rel = p.relative_to(repo_root).as_posix()
@@ -427,18 +526,19 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                             f"instead of Python type (e.g. int, str, object)"
                         )
 
-        # 5. Sprawdź w klasach przekazywanie `self.<attr>: T | None` po przypisaniu bez zmiennej lokalnej
+        # 8. Sprawdź w klasach przekazywanie `self.<attr>: T | None` oraz `self.<field>.<attr>: T | None`
         for cls in ast.walk(tree):
             if not isinstance(cls, ast.ClassDef):
                 continue
             opt_self_attrs = _collect_optional_self_attrs(cls)
-            if not opt_self_attrs:
+            field_types = _collect_self_field_types(cls, known_opt_classes)
+            if not opt_self_attrs and not field_types:
                 continue
             for item in cls.body:
                 if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 m_nodes = _walk_same_scope(item.body)
-                assigned_non_none: dict[str, int] = {}
+                assigned_paths: dict[tuple[str, ...], tuple[int, str]] = {}
                 for n in m_nodes:
                     if isinstance(n, ast.Assign) and not _is_none_constant(n.value):
                         for t in n.targets:
@@ -448,11 +548,32 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                                 and t.value.id == "self"
                                 and t.attr in opt_self_attrs
                             ):
-                                assigned_non_none.setdefault(t.attr, n.lineno)
-                for attr_name, assign_line in assigned_non_none.items():
-                    if _has_self_attr_narrowing(m_nodes, attr_name):
+                                assigned_paths.setdefault(
+                                    (t.attr,),
+                                    (n.lineno, f"declared as 'T | None' at line {opt_self_attrs[t.attr]}"),
+                                )
+                            elif (
+                                isinstance(t, ast.Attribute)
+                                and isinstance(t.value, ast.Attribute)
+                                and isinstance(t.value.value, ast.Name)
+                                and t.value.value.id == "self"
+                                and t.value.attr in field_types
+                            ):
+                                target_cls_name = field_types[t.value.attr]
+                                if t.attr in project_opt_attrs[target_cls_name]:
+                                    decl_line = project_opt_attrs[target_cls_name][t.attr]
+                                    assigned_paths.setdefault(
+                                        (t.value.attr, t.attr),
+                                        (
+                                            n.lineno,
+                                            f"declared as 'T | None' on '{target_cls_name}' at line {decl_line}",
+                                        ),
+                                    )
+
+                for attr_path, (assign_line, decl_desc) in assigned_paths.items():
+                    if _has_self_attr_path_narrowing(m_nodes, attr_path, min_lineno=assign_line):
                         continue
-                    decl_line = opt_self_attrs[attr_name]
+                    expr_label = "self." + ".".join(attr_path)
                     for n in m_nodes:
                         if isinstance(n, ast.Call) and n.lineno >= assign_line:
                             call_name = (
@@ -463,10 +584,10 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                             if call_name in _SAFE_OPTIONAL_CALLS:
                                 continue
                             all_call_args = list(n.args) + [kw.value for kw in n.keywords]
-                            if any(_is_self_attr_expr(arg, attr_name) for arg in all_call_args):
+                            if any(_is_self_attr_path(arg, attr_path) for arg in all_call_args):
                                 issues.append(
                                     f"[PyTypeChecker] {rel}:{n.lineno} in '{cls.name}.{item.name}': "
-                                    f"passing optional attribute 'self.{attr_name}' (declared as 'T | None' at line {decl_line}) "
+                                    f"passing optional attribute '{expr_label}' ({decl_desc}) "
                                     f"directly to '{call_name}()'; assign to a local variable first"
                                 )
 
@@ -477,6 +598,8 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
             scope_nodes = _walk_same_scope(fn.body)
             any_none_vars: dict[str, int] = {}
             generic_qt_vars: dict[str, tuple[str, int]] = {}
+            getattr_collections: dict[str, int] = {}
+            any_seq_params: set[str] = set()
 
             # 1. Sprawdź parametry z domyślną wartością None i adnotacją Any lub generycznym QObject/QWidget
             pos_args = fn.args.posonlyargs + fn.args.args
@@ -488,6 +611,8 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                 qt_base = _is_generic_qt_annotation(arg.annotation)
                 if qt_base is not None:
                     generic_qt_vars[arg.arg] = (qt_base, arg.lineno)
+                if _annotation_contains_any(arg.annotation):
+                    any_seq_params.add(arg.arg)
 
             for idx, arg in enumerate(fn.args.kwonlyargs):
                 kw_def = fn.args.kw_defaults[idx]
@@ -496,8 +621,10 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                 qt_base = _is_generic_qt_annotation(arg.annotation)
                 if qt_base is not None:
                     generic_qt_vars[arg.arg] = (qt_base, arg.lineno)
+                if _annotation_contains_any(arg.annotation):
+                    any_seq_params.add(arg.arg)
 
-            # 2. Sprawdź zmienne lokalne `x: Any = None`, `x = getattr(..., None)` oraz `x: QObject | None = ...`
+            # 2. Sprawdź zmienne lokalne `x: Any = None`, `x = getattr(..., None)`, kolekcje `getattr` oraz `x: QObject | None = ...`
             for node in scope_nodes:
                 if (
                     isinstance(node, ast.AnnAssign)
@@ -509,10 +636,52 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                     qt_base = _is_generic_qt_annotation(node.annotation)
                     if qt_base is not None:
                         generic_qt_vars[node.target.id] = (qt_base, node.lineno)
-                elif isinstance(node, ast.Assign) and _is_getattr_none_call(node.value):
-                    for t in node.targets:
-                        if isinstance(t, ast.Name) and not t.id.startswith("_"):
-                            any_none_vars[t.id] = node.lineno
+                elif isinstance(node, ast.Assign):
+                    if _is_getattr_none_call(node.value):
+                        for t in node.targets:
+                            if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                                any_none_vars[t.id] = node.lineno
+                    elif _contains_getattr_none(node.value):
+                        for t in node.targets:
+                            if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                                getattr_collections[t.id] = node.lineno
+
+            # 2b. Kolekcje z `getattr(..., None)` iterowane bez `isinstance()`
+            for node in scope_nodes:
+                if (
+                    isinstance(node, (ast.For, ast.AsyncFor))
+                    and isinstance(node.iter, ast.Name)
+                    and node.iter.id in getattr_collections
+                    and isinstance(node.target, ast.Name)
+                ):
+                    loop_var = node.target.id
+                    loop_nodes = _walk_same_scope(node.body)
+                    if not _has_isinstance_narrowing(loop_nodes, loop_var):
+                        any_none_vars.setdefault(loop_var, getattr_collections[node.iter.id])
+
+            # 2c. Wyniki wywołań dynamicznych z `getattr(..., None)` iterowane bez `isinstance()`
+            dynamic_call_results: dict[str, tuple[str, int]] = {}
+            for node in scope_nodes:
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    callee = node.value.func
+                    if isinstance(callee, ast.Name) and callee.id in any_none_vars:
+                        for t in node.targets:
+                            if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                                dynamic_call_results[t.id] = (callee.id, node.lineno)
+
+            for res_var, (callee_name, assign_line) in dynamic_call_results.items():
+                if _has_isinstance_narrowing(scope_nodes, res_var):
+                    continue
+                for node in scope_nodes:
+                    if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and _is_named_expr(
+                        node.iter, res_var
+                    ):
+                        line_no = getattr(node, "lineno", assign_line)
+                        issues.append(
+                            f"[PyTypeChecker] {rel}:{line_no} in '{fn.name}': "
+                            f"iterating over '{res_var}' returned from dynamic 'getattr(..., None)' call "
+                            f"'{callee_name}()' (assigned at line {assign_line}) without isinstance() narrowing"
+                        )
 
             # 3. Sprawdź niebezpieczne użycia zmiennych `Any | None` bez zawężenia isinstance(...)
             for var_name, decl_line in any_none_vars.items():
@@ -556,7 +725,51 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                             f"(declared at line {decl_line}); use a specific type union 'T | None' instead of 'Any'"
                         )
 
-            # 4. Sprawdź przypisania atrybutów `var.attr = ...` na generycznych `QObject`/`QWidget`/`object`
+            # 5. Indeksowanie `e[idx]` (także owinięte w int/float/str/bool) w `.append(...)` po `isinstance(e, (tuple, list))` nad Sequence[Any]
+            if any_seq_params:
+                for node in scope_nodes:
+                    if (
+                        isinstance(node, (ast.For, ast.AsyncFor))
+                        and isinstance(node.iter, ast.Name)
+                        and node.iter.id in any_seq_params
+                        and isinstance(node.target, ast.Name)
+                    ):
+                        elem_var = node.target.id
+                        for sub in _walk_same_scope(node.body):
+                            if isinstance(sub, ast.If) and _is_tuple_list_isinstance(sub.test, elem_var):
+                                branch_nodes = _walk_same_scope(sub.body)
+                                for call_n in branch_nodes:
+                                    if (
+                                        isinstance(call_n, ast.Call)
+                                        and isinstance(call_n.func, ast.Attribute)
+                                        and call_n.func.attr == "append"
+                                        and len(call_n.args) == 1
+                                    ):
+                                        append_arg = call_n.args[0]
+                                        has_uncast_subscript = isinstance(append_arg, ast.Subscript) and _is_named_expr(
+                                            append_arg.value, elem_var
+                                        )
+                                        has_direct_cast_subscript = False
+                                        if (
+                                            isinstance(append_arg, ast.Call)
+                                            and isinstance(append_arg.func, ast.Name)
+                                            and append_arg.func.id in ("int", "float", "str", "bool")
+                                            and len(append_arg.args) == 1
+                                        ):
+                                            inner_sub = append_arg.args[0]
+                                            has_direct_cast_subscript = isinstance(
+                                                inner_sub, ast.Subscript
+                                            ) and _is_named_expr(inner_sub.value, elem_var)
+
+                                        if has_uncast_subscript or has_direct_cast_subscript:
+                                            issues.append(
+                                                f"[PyTypeChecker] {rel}:{call_n.lineno} in '{fn.name}': "
+                                                f"passing '{elem_var}[...]' after 'isinstance({elem_var}, (tuple, list))' "
+                                                f"into '.append()' on 'Any' sequence; assign to a local variable and "
+                                                f"narrow with 'isinstance(..., int)' or use concrete parameter types"
+                                            )
+
+            # 6. Sprawdź przypisania atrybutów `var.attr = ...` na generycznych `QObject`/`QWidget`/`object`
             for var_name, (qt_base, decl_line) in generic_qt_vars.items():
                 if _has_isinstance_narrowing(scope_nodes, var_name):
                     continue
@@ -572,6 +785,217 @@ def check_ide_type_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
                             f"(declared at line {decl_line}); annotate with concrete class (e.g. 'LogTab | None')"
                         )
 
+            # 9. Dostęp do atrybutu na wyrażeniu indeksowanym `x[idx].attr` mimo `isinstance(x[idx], ...)`
+            narrowed_subscripts: dict[str, tuple[str, int]] = {}
+            for node in scope_nodes:
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "isinstance"
+                    and node.args
+                ):
+                    checked_arg = node.args[0]
+                    if isinstance(checked_arg, ast.Subscript):
+                        narrowed_subscripts.setdefault(ast.dump(checked_arg), (ast.unparse(checked_arg), node.lineno))
+            if narrowed_subscripts:
+                for node in scope_nodes:
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Subscript):
+                        sub_dump = ast.dump(node.value)
+                        if sub_dump in narrowed_subscripts:
+                            sub_expr_text, isinst_line = narrowed_subscripts[sub_dump]
+                            issues.append(
+                                f"[PyUnresolvedReferences] {rel}:{node.lineno} in '{fn.name}': "
+                                f"accessing attribute '{sub_expr_text}.{node.attr}' after "
+                                f"'isinstance({sub_expr_text}, ...)' at line {isinst_line}; "
+                                f"assign '{sub_expr_text}' to a local variable before isinstance()"
+                            )
+
+    return issues
+
+
+def _block_ends_with_raise(stmts: list[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], ast.Raise)
+
+
+def check_broad_exceptions(files: list[Path], repo_root: Path) -> list[str]:
+    """Wykrywa zbyt szerokie klauzule except: / except Exception: bez re-raise (PyBroadException)."""
+    issues: list[str] = []
+    for p in files:
+        rel = p.relative_to(repo_root).as_posix()
+        content = p.read_text(encoding="utf-8")
+        lines = content.splitlines()
+        tree = ast.parse(content, filename=rel)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if _block_ends_with_raise(node.body):
+                continue
+            line_idx = node.lineno - 1
+            cur_line = lines[line_idx] if 0 <= line_idx < len(lines) else ""
+            prev_line = lines[line_idx - 1] if line_idx >= 1 else ""
+            if "noinspection PyBroadException" in cur_line or "noinspection PyBroadException" in prev_line:
+                continue
+
+            if node.type is None:
+                issues.append(
+                    f"[PyBroadException] {rel}:{node.lineno}: bare 'except:' clause is too broad; "
+                    f"catch specific exception types"
+                )
+            elif isinstance(node.type, ast.Name) and node.type.id == "Exception":
+                issues.append(
+                    f"[PyBroadException] {rel}:{node.lineno}: overly broad 'except Exception' clause; "
+                    f"catch specific exception types"
+                )
+    return issues
+
+
+_RE_PATTERN_FUNCS = frozenset(
+    {"compile", "search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"}
+)
+_RE_ANCHOR_ESCAPES = frozenset({"b", "B", "A", "Z", "g"})
+
+
+def _extract_regex_pattern_string(node: ast.AST) -> str | None:
+    """Wyciąga tekst wzorca regex z literału lub f-stringa (zastępując pola f-stringa placeholderem)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            else:
+                parts.append("missing_value")
+        return "".join(parts)
+    return None
+
+
+def _is_single_char_regex_atom(branch: str) -> bool:
+    """Sprawdza, czy gałąź alternatywy regex to pojedynczy znak lub pojedyncza klasa/ucieczka znakowa."""
+    if not branch:
+        return False
+    if len(branch) == 1:
+        return branch not in "^$.*+?()|[]{}\\"
+    if len(branch) == 2 and branch[0] == "\\":
+        return branch[1] not in _RE_ANCHOR_ESCAPES and not branch[1].isdigit()
+    return False
+
+
+def _split_top_level_alternation(inner: str) -> list[str]:
+    """Dzieli wnętrze grupy regex na gałęzie najwyższego poziomu rozdzielone `|`."""
+    branches: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_class = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(inner[i + 1])
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            cur.append(ch)
+        elif ch == "[":
+            in_class = True
+            cur.append(ch)
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "|" and depth == 0:
+            branches.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    branches.append("".join(cur))
+    return branches
+
+
+def _iter_regex_groups(pattern: str) -> list[tuple[bool, str, str]]:
+    """Zwraca listę (is_non_capturing, inner_text, next_char) dla grup w wyrażeniu regularnym."""
+    groups: list[tuple[bool, str, str]] = []
+    stack: list[tuple[int, bool]] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            if pattern[i : i + 3] == "(?:":
+                stack.append((i + 3, True))
+                i += 3
+                continue
+            if i + 1 < n and pattern[i + 1] == "?":
+                stack.append((-1, False))
+                i += 2
+                continue
+            stack.append((i + 1, False))
+            i += 1
+            continue
+        if ch == ")" and stack:
+            start_pos, is_nc = stack.pop()
+            if start_pos >= 0:
+                next_ch = pattern[i + 1] if i + 1 < n else ""
+                groups.append((is_nc, pattern[start_pos:i], next_ch))
+        i += 1
+    return groups
+
+
+def check_regexp_pitfalls(files: list[Path], repo_root: Path) -> list[str]:
+    """Wykrywa ostrzeżenia IntelliJ RegExp: Single character alternation oraz Unnecessary non-capturing group."""
+    issues: list[str] = []
+    for p in files:
+        rel = p.relative_to(repo_root).as_posix()
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "re"
+                and node.func.attr in _RE_PATTERN_FUNCS
+                and node.args
+            ):
+                continue
+
+            pattern = _extract_regex_pattern_string(node.args[0])
+            if not pattern:
+                continue
+
+            for is_nc, inner, next_ch in _iter_regex_groups(pattern):
+                branches = _split_top_level_alternation(inner)
+                if len(branches) >= 2 and all(_is_single_char_regex_atom(b) for b in branches):
+                    issues.append(
+                        f"[RegExpSingleCharAlternation] {rel}:{node.lineno}: "
+                        f"single character alternation '{inner}' in RegExp; use a character class '[...]'"
+                    )
+                elif is_nc and len(branches) == 1 and next_ch not in ("?", "*", "+", "{"):
+                    issues.append(
+                        f"[RegExpUnnecessaryNonCapturingGroup] {rel}:{node.lineno}: "
+                        f"unnecessary non-capturing group '(?:{inner})' in RegExp"
+                    )
     return issues
 
 
@@ -839,15 +1263,25 @@ def check_try_except_imports(files: list[Path], repo_root: Path) -> list[str]:
     return issues
 
 
-def check_test_conventions(tests_dir: Path, repo_root: Path) -> list[str]:
-    """Weryfikuje konwencje w plikach testowych.
+def _collect_non_package_script_names(repo_root: Path) -> set[str]:
+    """Zbiera nazwy modułów z katalogów scripts/ i dev-scripts/, które nie są pakietami w Source Root IDE."""
+    names: set[str] = set()
+    for folder in ("scripts", "dev-scripts"):
+        d = repo_root / folder
+        if d.is_dir() and not (d / "__init__.py").exists():
+            for p in d.glob("*.py"):
+                if p.stem != "__init__":
+                    names.add(p.stem)
+    return names
 
-    W tym: obecność komentarza wyciszającego '# noinspection PyPackageRequirements'
-    przed importami biblioteki pytest, zapobiegając fałszywym ostrzeżeniom inspekcji IDE.
-    """
+
+def check_test_conventions(tests_dir: Path, repo_root: Path) -> list[str]:
+    """Weryfikuje konwencje w plikach testowych (import pytest, importy skryptów, patch.object na kontrolerach)."""
     issues: list[str] = []
     if not tests_dir.is_dir():
         return issues
+
+    script_module_names = _collect_non_package_script_names(repo_root)
 
     for py_file in sorted(tests_dir.rglob("*.py")):
         rel = py_file.relative_to(repo_root).as_posix()
@@ -884,6 +1318,39 @@ def check_test_conventions(tests_dir: Path, repo_root: Path) -> list[str]:
                         f"'# noinspection PyPackageRequirements' to prevent IDE inspection warnings"
                     )
 
+        tree = ast.parse(content, filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_mod = alias.name.split(".")[0]
+                    if top_mod in script_module_names:
+                        issues.append(
+                            f"[PyUnresolvedReferences] {rel}:{node.lineno}: direct 'import {alias.name}' from "
+                            f"scripts/dev-scripts fails in IDE; load via importlib.util.spec_from_file_location"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top_mod = node.module.split(".")[0]
+                if top_mod in script_module_names:
+                    issues.append(
+                        f"[PyUnresolvedReferences] {rel}:{node.lineno}: direct 'from {node.module} import ...' "
+                        f"from scripts/dev-scripts fails in IDE; load via importlib.util.spec_from_file_location"
+                    )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "patch"
+                and node.func.attr == "object"
+                and len(node.args) >= 2
+            ):
+                target_arg = node.args[0]
+                if isinstance(target_arg, ast.Attribute) and target_arg.attr.endswith("_controller"):
+                    target_src = ast.unparse(target_arg)
+                    issues.append(
+                        f"[PyUnresolvedReferences] {rel}:{node.lineno}: 'patch.object({target_src}, ...)' may fail "
+                        f"IDE attribute resolution; assign '{target_src}' to an explicitly typed local variable first"
+                    )
+
     return issues
 
 
@@ -895,10 +1362,14 @@ def run_ast_checks(repo_root: Path) -> list[str]:
         if target_dir.is_dir():
             files.extend(p for p in sorted(target_dir.rglob("*.py")) if not p.name.startswith("ui_"))
 
+    strict_exc_files = [p for p in files if p.relative_to(repo_root).parts[0] in ("log_viewer", "scripts")]
+
     return (
         check_duplicated_code(files, repo_root)
         + check_dead_stores(files, repo_root)
         + check_ide_type_pitfalls(files, repo_root)
+        + check_broad_exceptions(strict_exc_files, repo_root)
+        + check_regexp_pitfalls(files, repo_root)
         + check_attributes_outside_init(files, repo_root)
         + check_shadowing_names(files, repo_root)
         + check_try_except_imports(files, repo_root)

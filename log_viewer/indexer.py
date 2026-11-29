@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import bisect
+import io
 import itertools
 import multiprocessing
 import multiprocessing.sharedctypes
@@ -25,6 +26,7 @@ from .helpers import (
     PARALLEL_INDEX_THRESHOLD_BYTES,
     is_compressed,
     open_maybe_compressed,
+    open_maybe_compressed_with_raw,
 )
 
 
@@ -50,7 +52,6 @@ class IndexView(Sequence[IndexEntry]):
     @typing.overload
     def __getitem__(self, index: int) -> IndexEntry: ...
 
-    # noinspection PyMethodOverriding
     @typing.overload
     def __getitem__(self, index: slice) -> list[IndexEntry]: ...
 
@@ -278,19 +279,19 @@ class LineIndexer:
         return IndexView(self._offsets, self._lines)
 
     @index.setter
-    def index(self, entries: Sequence[Any]) -> None:
+    def index(self, entries: Sequence[IndexEntry | tuple[int, int] | list[int]]) -> None:
         self._offsets = array.array("Q")
         self._lines = array.array("Q")
         for e in entries:
             if isinstance(e, IndexEntry):
                 self._offsets.append(e.offset)
                 self._lines.append(e.line)
-            elif isinstance(e, (tuple, list)):
-                self._offsets.append(e[0])
-                self._lines.append(e[1])
-            else:
-                self._offsets.append(getattr(e, "offset", 0))
-                self._lines.append(getattr(e, "line", 0))
+            elif isinstance(e, (tuple, list)) and len(e) >= 2:
+                raw_offset = e[0]
+                raw_line = e[1]
+                if isinstance(raw_offset, int) and isinstance(raw_line, int):
+                    self._offsets.append(raw_offset)
+                    self._lines.append(raw_line)
         if not self._offsets:
             self._offsets.append(0)
             self._lines.append(0)
@@ -435,6 +436,11 @@ class LineIndexer:
         self.line_count = total_lines
         self._last_indexed_offset = full_offsets[-1] if full_offsets else 0
 
+    def set_encoding(self, encoding: str) -> None:
+        """Bezpiecznie aktualizuje kodowanie dekodowania linii bez przebudowy indeksu."""
+        with self._file_lock:
+            self.encoding = encoding
+
     def _decode_raw_line(self, raw: bytes) -> str:
         """Dekoduje surowe bajty linii tekstu i usuwa znaki nowej linii."""
         raw = raw.rstrip(b"\r\n")
@@ -476,7 +482,7 @@ class LineIndexer:
         last_byte = b""
         chunk_size = INDEX_CHUNK_BYTES if self.is_compressed else _SINGLE_THREAD_READ_CHUNK_SIZE
         buf = bytearray(chunk_size)
-        with open_maybe_compressed(str(self.path), "rb") as f:
+        with open_maybe_compressed_with_raw(str(self.path)) as (f, raw_fh):
             has_readinto, readinto_fn = _get_readinto(f)
             while True:
                 if self._cancel_event is not None and self._cancel_event.is_set():
@@ -507,7 +513,13 @@ class LineIndexer:
                 line_num += nl_count
                 bytes_read += chunk_len
                 if self._progress_cb and self.size > 0:
-                    raw_pct = bytes_read / self.size * 100.0
+                    progress_bytes = bytes_read
+                    if self.is_compressed and raw_fh is not None:
+                        try:
+                            progress_bytes = raw_fh.tell()
+                        except (OSError, io.UnsupportedOperation):
+                            progress_bytes = bytes_read
+                    raw_pct = progress_bytes / self.size * 100.0
                     self._progress_cb(min(99.9, raw_pct) if self.is_compressed else min(100.0, raw_pct))
 
         if bytes_read > 0 and last_byte != b"\n":
@@ -525,68 +537,184 @@ class LineIndexer:
         self.line_count = line_num
         self._last_indexed_offset = last_indexed_offset
 
-    def update_from(self, new_size: int, progress_cb: Callable[[float], None] | None = None) -> int:
+    def _scan_incremental_handle(
+        self,
+        f: typing.IO[bytes],
+        old_size: int,
+        base_line: int,
+        last_indexed_offset: int,
+        bytes_to_read: int,
+        target_offsets: array.array[int],
+        target_lines: array.array[int],
+        progress_cb: Callable[[float], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, int, int, bytes, bool]:
+        """Skanuje przyrost pliku z otwartego uchwytu `f`, zwracając zebrane metryki bez modyfikacji pól obiektu."""
+        f.seek(old_size)
+        buf = bytearray(INDEX_CHUNK_BYTES)
+        has_readinto, readinto_fn = _get_readinto(f)
+        bytes_read = 0
+        total_new_nls = 0
+        last_byte = b""
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return bytes_read, total_new_nls, last_indexed_offset, last_byte, True
+            if has_readinto:
+                n = int(readinto_fn(buf))
+            else:
+                chunk = f.read(INDEX_CHUNK_BYTES)
+                n = len(chunk)
+                buf[:n] = chunk
+            if not n:
+                break
+            chunk_len = n
+            last_byte = bytes(buf[n - 1 : n])
+
+            base = old_size + bytes_read
+            last_indexed_offset, nl_count = _collect_chunk_index_entries(
+                buf,
+                base,
+                base_line,
+                last_indexed_offset,
+                self.index_interval_bytes,
+                offsets=target_offsets,
+                lines=target_lines,
+                chunk_len=chunk_len,
+            )
+            total_new_nls += nl_count
+            base_line += nl_count
+            bytes_read += chunk_len
+            if progress_cb and bytes_to_read > 0:
+                progress_cb(min(100.0, bytes_read / bytes_to_read * 100.0))
+
+        return bytes_read, total_new_nls, last_indexed_offset, last_byte, False
+
+    def _commit_incremental_update(
+        self,
+        old_size: int,
+        line_num: int,
+        had_trailing_nl: bool,
+        bytes_read: int,
+        total_new_nls: int,
+        last_indexed_offset: int,
+        last_byte: bytes,
+    ) -> int:
+        """Oblicza liczbę nowych linii i aktualizuje stan licznika indeksu (wywoływać pod self._file_lock)."""
+        self._cursor_pos = None
+
+        if had_trailing_nl:
+            new_lines = total_new_nls + (1 if bytes_read > 0 and last_byte != b"\n" else 0)
+        elif total_new_nls == 0:
+            new_lines = 0
+        else:
+            new_lines = (total_new_nls - 1) + (1 if last_byte != b"\n" else 0)
+
+        self.has_trailing_newline = (bytes_read == 0 and had_trailing_nl) or (last_byte == b"\n")
+        self.line_count = line_num + new_lines
+        self._last_indexed_offset = last_indexed_offset
+        self.size = old_size + bytes_read
+        return new_lines
+
+    def _prepare_incremental_state(self, new_size: int) -> tuple[int, int, int, int, bool, int] | None:
+        """Zwraca spójny stan początkowy do przyrostowego indeksowania pod blokadą _file_lock."""
+        old_size = self.size
+        if new_size <= old_size:
+            return None
+        bytes_to_read = new_size - old_size
+        line_num = self.line_count
+        last_indexed_offset = self._last_indexed_offset
+        had_trailing_nl = self.has_trailing_newline
+        base_line = line_num if had_trailing_nl else max(0, line_num - 1)
+        return old_size, bytes_to_read, line_num, last_indexed_offset, had_trailing_nl, base_line
+
+    def update_from(
+        self,
+        new_size: int,
+        progress_cb: Callable[[float], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        use_dedicated_handle: bool = False,
+    ) -> int:
         """Inkrementalna aktualizacja indeksu. Dla skompresowanych zwraca 0."""
         if new_size <= self.size:
             return 0
         if self.is_compressed:
             return 0
 
-        with self._file_lock:
-            old_size = self.size
-            if new_size <= old_size:
-                return 0
-            bytes_to_read = new_size - old_size
-            line_num = self.line_count
-            last_indexed_offset = self._last_indexed_offset
-            bytes_read = 0
-            total_new_nls = 0
-            last_byte = b""
-            had_trailing_nl = self.has_trailing_newline
-            base_line = line_num if had_trailing_nl else max(0, line_num - 1)
+        if use_dedicated_handle:
+            with self._file_lock:
+                state = self._prepare_incremental_state(new_size)
+                if state is None:
+                    return 0
+                old_size, bytes_to_read, line_num, last_indexed_offset, had_trailing_nl, base_line = state
 
-            f = self._get_file()
-            f.seek(old_size)
-            buf = bytearray(INDEX_CHUNK_BYTES)
-            has_readinto, readinto_fn = _get_readinto(f)
-            while True:
-                if has_readinto:
-                    n = int(readinto_fn(buf))
-                else:
-                    chunk = f.read(INDEX_CHUNK_BYTES)
-                    n = len(chunk)
-                    buf[:n] = chunk
-                if not n:
-                    break
-                chunk_len = n
-                last_byte = bytes(buf[n - 1 : n])
-
-                base = old_size + bytes_read
-                last_indexed_offset, nl_count = self._consume_chunk_index_entries(
-                    buf, base, base_line, last_indexed_offset, chunk_len=chunk_len
+            local_offsets: array.array[int] = array.array("Q")
+            local_lines: array.array[int] = array.array("Q")
+            with open(str(self.path), "rb", buffering=1024 * 1024) as f:
+                bytes_read, total_new_nls, new_last_offset, last_byte, cancelled = self._scan_incremental_handle(
+                    f,
+                    old_size,
+                    base_line,
+                    last_indexed_offset,
+                    bytes_to_read,
+                    local_offsets,
+                    local_lines,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
                 )
-                total_new_nls += nl_count
+            if cancelled:
+                return 0
 
-                base_line += nl_count
-                bytes_read += chunk_len
-                if progress_cb and bytes_to_read > 0:
-                    progress_cb(min(100.0, bytes_read / bytes_to_read * 100.0))
+            with self._file_lock:
+                if self.size != old_size:
+                    return 0
+                if local_offsets:
+                    self._offsets.extend(local_offsets)
+                    self._lines.extend(local_lines)
+                return self._commit_incremental_update(
+                    old_size,
+                    line_num,
+                    had_trailing_nl,
+                    bytes_read,
+                    total_new_nls,
+                    new_last_offset,
+                    last_byte,
+                )
 
-            self._cursor_pos = None
+        with self._file_lock:
+            state = self._prepare_incremental_state(new_size)
+            if state is None:
+                return 0
+            old_size, bytes_to_read, line_num, last_indexed_offset, had_trailing_nl, base_line = state
 
-            if had_trailing_nl:
-                new_lines = total_new_nls + (1 if bytes_read > 0 and last_byte != b"\n" else 0)
-            else:
-                if total_new_nls == 0:
-                    new_lines = 0
-                else:
-                    new_lines = (total_new_nls - 1) + (1 if last_byte != b"\n" else 0)
-
-            self.has_trailing_newline = (bytes_read == 0 and had_trailing_nl) or (last_byte == b"\n")
-            self.line_count = line_num + new_lines
-            self._last_indexed_offset = last_indexed_offset
-            self.size = old_size + bytes_read
-            return new_lines
+            local_offsets_sync: array.array[int] = array.array("Q")
+            local_lines_sync: array.array[int] = array.array("Q")
+            cached_fh = self._get_file()
+            bytes_read, total_new_nls, new_last_offset, last_byte, cancelled = self._scan_incremental_handle(
+                cached_fh,
+                old_size,
+                base_line,
+                last_indexed_offset,
+                bytes_to_read,
+                local_offsets_sync,
+                local_lines_sync,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if cancelled:
+                return 0
+            if local_offsets_sync:
+                self._offsets.extend(local_offsets_sync)
+                self._lines.extend(local_lines_sync)
+            return self._commit_incremental_update(
+                old_size,
+                line_num,
+                had_trailing_nl,
+                bytes_read,
+                total_new_nls,
+                new_last_offset,
+                last_byte,
+            )
 
     @staticmethod
     def _advance_lines(f: typing.IO[bytes], needed: int) -> bool:

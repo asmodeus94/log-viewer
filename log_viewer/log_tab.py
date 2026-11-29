@@ -34,7 +34,15 @@ from .filter_engine import FilterEngine
 from .indexer import LineIndexer
 from .ui.ui_log_tab import Ui_LogTab
 from .widgets import LogPlainTextEdit, MiniMap, SearchResultsModel
-from .workers import ExportWorker, FilterWorker, IncrementalFilterWorker, IndexerWorker, SaveAsWorker, SaveWorker
+from .workers import (
+    ExportWorker,
+    FilterWorker,
+    IncrementalFilterWorker,
+    IncrementalIndexWorker,
+    IndexerWorker,
+    SaveAsWorker,
+    SaveWorker,
+)
 
 _running_tasks: set[tuple[QtCore.QThread, QtCore.QObject]] = set()
 
@@ -74,7 +82,6 @@ class LogTab(QWidget):
         """Chroni wątek i workera przed Python GC, dopóki nie zakończą pracy."""
         task_ref = (thread, worker)
         _running_tasks.add(task_ref)
-        # noinspection PyUnresolvedReferences
         thread.finished.connect(lambda r=task_ref: _running_tasks.discard(r))
 
     def start_filter_worker_thread(
@@ -92,20 +99,19 @@ class LogTab(QWidget):
         worker.finished.connect(on_finished, QtCore.Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit, QtCore.Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater, QtCore.Qt.ConnectionType.QueuedConnection)
-        # noinspection PyUnresolvedReferences
         thread.finished.connect(thread.deleteLater, QtCore.Qt.ConnectionType.QueuedConnection)
         thread.start()
 
     def __init__(self, main_window: LogViewerWindow, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._main = main_window
-        self.file_controller = FileController(self)
-        self.edit_controller = EditController(self)
-        self.search_controller = SearchController(self)
-        self.filter_controller = FilterController(self)
-        self.bookmark_controller = BookmarkController(self)
-        self.ui_controller = UIController(self)
-        self.viewport_controller = ViewportController(self)
+        self.file_controller: FileController = FileController(self)
+        self.edit_controller: EditController = EditController(self)
+        self.search_controller: SearchController = SearchController(self)
+        self.filter_controller: FilterController = FilterController(self)
+        self.bookmark_controller: BookmarkController = BookmarkController(self)
+        self.ui_controller: UIController = UIController(self)
+        self.viewport_controller: ViewportController = ViewportController(self)
 
         # Stan pliku
         self.file_path: str | None = None
@@ -192,6 +198,11 @@ class LogTab(QWidget):
         self.inc_ctime_str: str = ""
         self.inc_filter_thread: QThread | None = None
         self.inc_filter_worker: IncrementalFilterWorker | None = None
+        self.inc_index_thread: QThread | None = None
+        self.inc_index_worker: IncrementalIndexWorker | None = None
+        self.inc_index_mtime_str: str = ""
+        self.inc_index_ctime_str: str = ""
+        self.inc_index_expected_indexer: LineIndexer | None = None
 
         # QThread workers (per-tab)
         self.indexer_thread: QThread | None = None

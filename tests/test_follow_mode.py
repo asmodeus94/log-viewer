@@ -104,3 +104,62 @@ def test_follow_background_tab_defers_render(temp_log_file, tmp_path: Path):
         assert tab1.needs_follow_refresh is False
     finally:
         window.close()
+
+
+def test_async_incremental_update_above_threshold(tmp_path: Path, qtbot):
+    """Dopisanie powyżej ASYNC_UPDATE_THRESHOLD_BYTES uruchamia IncrementalIndexWorker i aktualizuje last_file_size."""
+    from log_viewer.helpers import ASYNC_UPDATE_THRESHOLD_BYTES
+
+    window = _create_window(tmp_path, "cfg_async_inc.json")
+    try:
+        log_path = tmp_path / "async_growth.log"
+        log_path.write_bytes(b"initial 0\ninitial 1\n")
+        path = str(log_path)
+        tab = _open_tab_with_indexer(window, path)
+        assert tab.indexer is not None
+        tab.last_file_size = tab.indexer.size
+        tab.last_file_inode = log_path.stat().st_ino
+
+        # 1. Ścieżka _check_for_updates_once (F5)
+        chunk_line = b"2026-11-29 [INFO] async growth payload line 0123456789abcdef\n"
+        repeat_count = (ASYNC_UPDATE_THRESHOLD_BYTES // len(chunk_line)) + 100
+        with open(log_path, "ab") as f:
+            f.write(chunk_line * repeat_count)
+        expected_size_1 = log_path.stat().st_size
+
+        with patch.object(tab, "set_status"):
+            tab.file_controller._check_for_updates_once()
+            assert tab.inc_index_worker is not None
+            qtbot.waitUntil(
+                lambda: (
+                    tab.inc_index_worker is None and tab.indexer is not None and tab.indexer.size == expected_size_1
+                ),
+                timeout=5000,
+            )
+
+        assert tab.indexer.line_count == 2 + repeat_count
+        assert tab.last_file_size == tab.indexer.size
+
+        # 2. Ścieżka follow_poll z aktywnym Follow
+        tab.follow_active = True
+        with open(log_path, "ab") as f:
+            f.write(chunk_line * repeat_count)
+        expected_size_2 = log_path.stat().st_size
+
+        with (
+            patch.object(tab, "set_status"),
+            patch("log_viewer.controllers.tab_file_controller.QTimer.singleShot"),
+        ):
+            tab.file_controller.follow_poll()
+            assert tab.inc_index_worker is not None
+            qtbot.waitUntil(
+                lambda: (
+                    tab.inc_index_worker is None and tab.indexer is not None and tab.indexer.size == expected_size_2
+                ),
+                timeout=5000,
+            )
+
+        assert tab.indexer.line_count == 2 + 2 * repeat_count
+        assert tab.last_file_size == tab.indexer.size
+    finally:
+        window.close()
