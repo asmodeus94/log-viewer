@@ -66,8 +66,8 @@ def test_follow_new_lines_scrolls_to_bottom(temp_log_file, tmp_path: Path):
         tab.text.verticalScrollBar().setValue(0)
 
         # Symulujemy dodanie nowych linii z wewnetrznej metody
-        with patch.object(tab, "_status"):
-            tab._on_follow_new_lines(new_line_count=5)
+        with patch.object(tab, "set_status"):
+            tab.file_controller.on_follow_new_lines(new_line_count=5)
 
         max_val = tab.text.verticalScrollBar().maximum()
         assert tab.text.verticalScrollBar().value() == max_val
@@ -92,7 +92,7 @@ def test_follow_background_tab_defers_render(temp_log_file, tmp_path: Path):
         tab1.needs_follow_refresh = False
 
         # Symulujemy przybycie nowych linii na karcie 1 (w tle)
-        with patch.object(tab1, "_status"):
+        with patch.object(tab1, "set_status"):
             tab1.file_controller.apply_follow_new_lines("mtime", "ctime", force_reload=True)
 
         # Karta w tle powinna odłożyć renderowanie i ustawić flagę needs_follow_refresh

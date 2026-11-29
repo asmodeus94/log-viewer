@@ -31,7 +31,7 @@ def app_context(tmp_path: Path):
 
     tab: LogTab = window._new_tab()
     tab.file_path = test_file
-    tab._on_index_done(LineIndexer(test_file, encoding="utf-8"))
+    tab.file_controller.on_index_done(LineIndexer(test_file, encoding="utf-8"))
     QtWidgets.QApplication.processEvents()
 
     yield window, tab, test_file
@@ -107,7 +107,7 @@ class TestEditController:
         tab.save_progress = QProgressDialog()
 
         with patch.object(QMessageBox, "information"), patch.object(tab, "start_reindex") as mock_reindex:
-            controller._on_save_done("backup.log")
+            controller.on_save_done("backup.log")
             assert len(tab.edit_buffer) == 0
             assert tab.save_progress is None
             mock_reindex.assert_called_once()
@@ -118,7 +118,7 @@ class TestEditController:
         tab.save_progress = QProgressDialog()
 
         with patch.object(QMessageBox, "critical") as mock_crit:
-            controller._on_save_error("Disk full")
+            controller.on_save_error("Disk full")
             assert tab.save_progress is None
             mock_crit.assert_called_once()
 
@@ -128,7 +128,7 @@ class TestEditController:
         tab.save_progress = QProgressDialog()
 
         with patch.object(QMessageBox, "warning") as mock_warn:
-            controller._on_save_compressed("Compressed error")
+            controller.on_save_compressed("Compressed error")
             assert tab.save_progress is None
             mock_warn.assert_called_once()
 
@@ -139,7 +139,7 @@ class TestEditController:
         tab.edit_buffer.set(1, "Edit")
 
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
-            controller._on_save_file_changed("File changed externally")
+            controller.on_save_file_changed("File changed externally")
             assert tab.save_progress is None
             assert len(tab.edit_buffer) == 1
 
@@ -154,7 +154,7 @@ class TestEditController:
             patch.object(QMessageBox, "information"),
             patch.object(tab, "start_reindex") as mock_reindex,
         ):
-            controller._on_save_file_changed("File changed externally")
+            controller.on_save_file_changed("File changed externally")
             assert tab.save_progress is None
             assert len(tab.edit_buffer) == 0
             mock_reindex.assert_called_once()
@@ -169,7 +169,7 @@ class TestEditController:
             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No),
             patch.object(QMessageBox, "information") as mock_info,
         ):
-            controller._on_save_file_changed("File changed externally")
+            controller.on_save_file_changed("File changed externally")
             assert tab.save_progress is None
             assert len(tab.edit_buffer) == 1
             mock_info.assert_called_once()
@@ -180,25 +180,25 @@ class TestEditController:
 
         dialog = QProgressDialog()
         tab.save_as_progress = dialog
-        controller._update_save_progress(50.0)
+        controller.update_save_progress(50.0)
         assert tab.save_as_progress is not None
         assert dialog.value() == 50
 
         tab.save_as_path = "test_save_as.log"
         with patch.object(QMessageBox, "information") as mock_info:
-            controller._on_save_as_done()
+            controller.on_save_as_done()
             assert tab.save_as_progress is None
             mock_info.assert_called_once()
 
         tab.save_as_progress = QProgressDialog()
         with patch.object(tab, "set_status") as mock_status:
-            controller._on_save_as_error("cancelled")
+            controller.on_save_as_error("cancelled")
             assert tab.save_as_progress is None
             mock_status.assert_called_once()
 
         tab.save_as_progress = QProgressDialog()
         with patch.object(QMessageBox, "critical") as mock_crit:
-            controller._on_save_as_error("Permission denied")
+            controller.on_save_as_error("Permission denied")
             assert tab.save_as_progress is None
             mock_crit.assert_called_once()
 
@@ -208,25 +208,25 @@ class TestEditController:
 
         dialog = QProgressDialog()
         tab.export_progress = dialog
-        controller._update_export_progress(75.0)
+        controller.update_export_progress(75.0)
         assert tab.export_progress is not None
         assert dialog.value() == 75
 
         tab.export_path = "export.txt"
         with patch.object(QMessageBox, "information") as mock_info, patch.object(tab, "set_status"):
-            controller._on_export_done(42)
+            controller.on_export_done(42)
             assert tab.export_progress is None
             mock_info.assert_called_once()
 
         tab.export_progress = QProgressDialog()
         with patch.object(tab, "set_status") as mock_status:
-            controller._on_export_error("cancelled")
+            controller.on_export_error("cancelled")
             assert tab.export_progress is None
             mock_status.assert_called_once()
 
         tab.export_progress = QProgressDialog()
         with patch.object(QMessageBox, "critical") as mock_crit:
-            controller._on_export_error("Write error")
+            controller.on_export_error("Write error")
             assert tab.export_progress is None
             mock_crit.assert_called_once()
 
@@ -236,7 +236,7 @@ class TestEditController:
         tab.save_progress = QProgressDialog()
 
         with patch.object(QMessageBox, "critical") as mock_crit, patch.object(tab, "set_status") as mock_status:
-            controller._on_save_error("cancelled")
+            controller.on_save_error("cancelled")
             assert tab.save_progress is None
             mock_crit.assert_not_called()
             mock_status.assert_called_once_with(tab.t("st_cancelled"))

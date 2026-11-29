@@ -35,7 +35,7 @@ def app_context(tmp_path: Path):
     tab: LogTab = window._new_tab()
     idx = LineIndexer(test_file, encoding="utf-8")
     tab.file_path = test_file
-    tab._on_index_done(idx)
+    tab.file_controller.on_index_done(idx)
     QtWidgets.QApplication.processEvents()
 
     yield window, tab, test_file
@@ -69,7 +69,7 @@ class TestFileController:
         mock_thread.isRunning.return_value = True
         tab.indexer_thread = mock_thread
 
-        controller._stop_background_threads()
+        controller.stop_background_threads()
         mock_worker.cancel.assert_called_once()
         mock_thread.quit.assert_called_once()
         assert tab.indexer_worker is None
@@ -104,7 +104,7 @@ class TestFileController:
 
         dialog = QProgressDialog()
         tab.index_progress = dialog
-        controller._on_index_progress(50.0)
+        controller.on_index_progress(50.0)
         assert tab.index_progress is not None
         assert dialog.value() == 50
 
@@ -114,7 +114,7 @@ class TestFileController:
 
         mock_worker = MagicMock()
         tab.indexer_worker = mock_worker
-        controller._cancel_indexing()
+        controller.cancel_indexing()
         mock_worker.cancel.assert_called_once()
 
     def test_close_index_progress(self, app_context):
@@ -122,7 +122,7 @@ class TestFileController:
         controller: FileController = tab.file_controller
 
         tab.index_progress = QProgressDialog()
-        controller._close_index_progress()
+        controller.close_index_progress()
         assert tab.index_progress is None
 
     def test_on_index_error_cancelled(self, app_context):
@@ -131,7 +131,7 @@ class TestFileController:
 
         tab.indexer = None
         with patch.object(window, "close_tab") as mock_close:
-            controller._on_index_error("cancelled")
+            controller.on_index_error("cancelled")
             mock_close.assert_called_once()
 
     def test_on_index_error_other(self, app_context):
@@ -139,7 +139,7 @@ class TestFileController:
         controller: FileController = tab.file_controller
 
         with patch.object(QMessageBox, "critical") as mock_crit:
-            controller._on_index_error("Some indexing failure")
+            controller.on_index_error("Some indexing failure")
             mock_crit.assert_called_once()
 
     def test_on_index_done(self, app_context):
@@ -148,7 +148,7 @@ class TestFileController:
 
         new_idx = LineIndexer(test_file, encoding="utf-8")
         with patch.object(tab, "load_window") as mock_load, patch.object(tab, "update_minimap") as mock_minimap:
-            controller._on_index_done(new_idx)
+            controller.on_index_done(new_idx)
             assert tab.indexer is new_idx
             mock_load.assert_called_with(at_line=0)
             mock_minimap.assert_called_once()
@@ -163,8 +163,8 @@ class TestFileController:
         assert tab.indexer_worker is not None
 
         new_idx = LineIndexer(test_file, encoding="utf-8")
-        with patch.object(controller, "_on_reindex_after_save") as mock_after:
-            controller._on_reindex_finished(new_idx)
+        with patch.object(controller, "on_reindex_after_save") as mock_after:
+            controller.on_reindex_finished(new_idx)
             mock_after.assert_called_with(new_idx, 15)
 
     def test_on_reindex_after_save(self, app_context):
@@ -173,7 +173,7 @@ class TestFileController:
 
         new_idx = LineIndexer(test_file, encoding="utf-8")
         with patch.object(tab, "load_window") as mock_load:
-            controller._on_reindex_after_save(new_idx, 25)
+            controller.on_reindex_after_save(new_idx, 25)
             assert tab.indexer is new_idx
             mock_load.assert_called_with(at_line=25, force_reload=True)
 
@@ -183,7 +183,7 @@ class TestFileController:
 
         tab.follow_active = True
         with patch.object(controller, "cmd_toggle_follow") as mock_toggle:
-            controller._cancel_follow_if_active()
+            controller.cancel_follow_if_active()
             mock_toggle.assert_called_once()
 
     def test_cmd_refresh_and_reload(self, app_context):
@@ -203,7 +203,7 @@ class TestFileController:
         controller: FileController = tab.file_controller
 
         assert not tab.follow_active
-        with patch.object(controller, "_follow_poll"):
+        with patch.object(controller, "follow_poll"):
             controller.cmd_toggle_follow()
             assert tab.follow_active
 
@@ -220,8 +220,8 @@ class TestFileController:
 
         # Symulacja wyniku incremental filter: (None, words_array)
         dummy_words = [1]
-        with patch.object(controller, "_apply_follow_new_lines") as mock_apply:
-            controller._on_inc_finished_slot((None, dummy_words))
+        with patch.object(controller, "apply_follow_new_lines") as mock_apply:
+            controller.on_inc_finished_slot((None, dummy_words))
             mock_apply.assert_called_once()
             assert tab.filter_results is not None
 
@@ -230,5 +230,5 @@ class TestFileController:
         controller: FileController = tab.file_controller
 
         with patch.object(tab, "set_status") as mock_status:
-            controller._on_follow_reindex_failed("timeout")
+            controller.on_follow_reindex_failed("timeout")
             mock_status.assert_called_once()

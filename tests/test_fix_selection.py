@@ -39,11 +39,11 @@ def test_highlight_and_scroll_does_not_select_text():
     tab = LogTab(main_window_mock)
     tab.text.setPlainText("Line 1\nLine 2\nLine 3")
     tab.line_map = [0, 1, 2]
-    tab._highlight_and_scroll(1)
+    tab.viewport_controller.highlight_and_scroll(1)
 
     # Kursor główny widgetu nie powinien mieć zaznaczonego tekstu
     assert tab.text.textCursor().hasSelection() is False
 
     # Ale powinno istnieć podświetlenie (ExtraSelection), które posiada zaznaczenie
-    assert tab._search_extra_sel is not None
-    assert tab._search_extra_sel.cursor.hasSelection() is True
+    assert tab.search_extra_sel is not None
+    assert tab.search_extra_sel.cursor.hasSelection() is True

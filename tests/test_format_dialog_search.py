@@ -140,7 +140,7 @@ class TestFormatDialogSearchAndFeatures:
 
         tab = win._new_tab()
         tab.file_path = str(log_file)
-        tab._on_index_done(LineIndexer(str(log_file), encoding="utf-8"))
+        tab.file_controller.on_index_done(LineIndexer(str(log_file), encoding="utf-8"))
         QApplication.processEvents()
 
         # W widoku głównym linia jest ucięta:

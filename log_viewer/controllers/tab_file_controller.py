@@ -31,13 +31,10 @@ class FileController(QObject):
 
     def stop_background_threads(self) -> None:
         """Bezpiecznie zatrzymuje aktywne workery i wątki pracujące w tle dla karty."""
-        self._stop_background_threads()
-
-    def _stop_background_threads(self) -> None:
-        """Bezpiecznie zatrzymuje aktywne workery i wątki pracujące w tle dla karty."""
         workers = (
             self.tab.indexer_worker,
             self.tab.filter_worker,
+            self.tab.search_worker,
             self.tab.save_worker,
             self.tab.save_as_worker,
             self.tab.export_worker,
@@ -53,6 +50,7 @@ class FileController(QObject):
 
         self.tab.indexer_worker = None
         self.tab.filter_worker = None
+        self.tab.search_worker = None
         self.tab.save_worker = None
         self.tab.save_as_worker = None
         self.tab.export_worker = None
@@ -62,6 +60,8 @@ class FileController(QObject):
             self.tab.indexer_thread,
             self.tab.filter_thread,
             self.tab.save_thread,
+            self.tab.save_as_thread,
+            self.tab.export_thread,
             self.tab.search_thread,
             self.tab.inc_filter_thread,
         )
@@ -77,6 +77,8 @@ class FileController(QObject):
         self.tab.indexer_thread = None
         self.tab.filter_thread = None
         self.tab.save_thread = None
+        self.tab.save_as_thread = None
+        self.tab.export_thread = None
         self.tab.search_thread = None
         self.tab.inc_filter_thread = None
 
@@ -95,7 +97,7 @@ class FileController(QObject):
             return
 
         # Bezpieczeństwo wątkowe: zatrzymaj poprzednie instancje
-        self._stop_background_threads()
+        self.stop_background_threads()
 
         if not preserve_state:
             self.tab.cmd_clear_filter(silent=True)
@@ -137,17 +139,17 @@ class FileController(QObject):
             dlg.setMinimumDuration(500)  # pokaż po 500ms
             dlg.setAutoClose(True)
             dlg.setAutoReset(True)
-            dlg.canceled.connect(self._cancel_indexing)
+            dlg.canceled.connect(self.cancel_indexing)
             index_progress = dlg
 
         self.tab.index_progress = index_progress
 
         self._launch_indexer_worker(
             path,
-            on_finished=self._on_index_done,
-            on_error=self._on_index_error,
-            on_progress=self._on_index_progress,
-            on_cleanup=self._close_index_progress,
+            on_finished=self.on_index_done,
+            on_error=self.on_index_error,
+            on_progress=self.on_index_progress,
+            on_cleanup=self.close_index_progress,
         )
 
     def _launch_indexer_worker(
@@ -182,7 +184,7 @@ class FileController(QObject):
         indexer_thread.start()
 
     @Slot(float)
-    def _on_index_progress(self, p: float) -> None:
+    def on_index_progress(self, p: float) -> None:
         """Slot dla sygnału progress z IndexerWorker. Aktualizuje status bar
         i dialog postępu. MUSI być metodą (nie closure) żeby Qt QueuedConnection
         działał poprawnie — closure nie jest picklowalne cross-thread."""
@@ -192,14 +194,14 @@ class FileController(QObject):
             dialog.setValue(int(p))
             dialog.setLabelText(self.tab.fmt("st_indexing", pct=f"{p:.1f}"))
 
-    def _cancel_indexing(self) -> None:
+    def cancel_indexing(self) -> None:
         """Anuluje indeksowanie — ustawia flagę w workerze."""
         worker = self.tab.indexer_worker
         if worker is not None:
             worker.cancel()
         self.tab.set_status(self.tab.t("st_cancelling"))
 
-    def _close_index_progress(self) -> None:
+    def close_index_progress(self) -> None:
         """Zamyka dialog postępu indeksowania (sukces, błąd, anulowanie)."""
         dialog = self.tab.index_progress
         if dialog is not None:
@@ -209,7 +211,7 @@ class FileController(QObject):
             self.tab.index_progress = None
 
     @Slot(object)
-    def _on_index_error(self, err: str) -> None:
+    def on_index_error(self, err: str) -> None:
         self.tab.file_loaded.emit(False)
         if err == "cancelled":
             # Anulowane przez użytkownika — nie pokazuj jako błąd, tylko status.
@@ -243,7 +245,8 @@ class FileController(QObject):
             self.tab.search_controller.reset_search_results(clear_pattern=False)
         else:
             self.tab.search_engine = None
-            self.tab.search_results = []
+            self.tab.search_results = Bitset(0)
+            self.tab.search_results_all = Bitset(0)
             self.tab.search_result_index = -1
 
     def _reset_search_and_filter_after_reindex(self, saved_line: int = 0) -> bool:
@@ -266,7 +269,7 @@ class FileController(QObject):
         return False
 
     @Slot(object)
-    def _on_index_done(self, idx: LineIndexer) -> None:
+    def on_index_done(self, idx: LineIndexer) -> None:
         if getattr(self.tab, "edit_buffer", None) is None:
             return
         if self.tab.indexer is not None:
@@ -332,22 +335,20 @@ class FileController(QObject):
 
         self._launch_indexer_worker(
             file_path,
-            on_finished=self._on_reindex_finished,
-            on_error=self._on_index_error,
-            on_progress=self._on_index_progress,
+            on_finished=self.on_reindex_finished,
+            on_error=self.on_index_error,
+            on_progress=self.on_index_progress,
         )
 
-    _start_reindex = start_reindex
-
     @Slot(object)
-    def _on_reindex_finished(self, idx: LineIndexer) -> None:
+    def on_reindex_finished(self, idx: LineIndexer) -> None:
         """Slot dla sygnału finished z reindex workera — przekazuje do
-        _on_reindex_after_save z zapamiętanym saved_line."""
+        on_reindex_after_save z zapamiętanym saved_line."""
         saved_line = self.tab.reindex_saved_line
-        self._on_reindex_after_save(idx, saved_line)
+        self.on_reindex_after_save(idx, saved_line)
 
     @Slot(object, int)
-    def _on_reindex_after_save(self, idx: LineIndexer, saved_line: int) -> None:
+    def on_reindex_after_save(self, idx: LineIndexer, saved_line: int) -> None:
         if self.tab.indexer is not None:
             try:
                 self.tab.indexer.close()
@@ -366,8 +367,6 @@ class FileController(QObject):
         """Wyłącza tryb śledzenia (follow) przy ręcznych przesunięciach użytkownika."""
         if self.tab.follow_active:
             self.cmd_toggle_follow()
-
-    _cancel_follow_if_active = cancel_follow_if_active
 
     def cmd_refresh(self) -> None:
         """Sprawdza plik pod kątem aktualizacji jednorazowo."""
@@ -407,7 +406,7 @@ class FileController(QObject):
         ctime_str = time.strftime("%H:%M:%S")
 
         if current_inode != self.tab.last_file_inode and self.tab.last_file_inode != 0:
-            self._start_follow_reindex(current_size, current_inode)
+            self.start_follow_reindex(current_size, current_inode)
             return
 
         if current_size > self.tab.last_file_size:
@@ -415,13 +414,13 @@ class FileController(QObject):
                 new_lines = indexer.update_from(current_size)
                 self.tab.last_file_size = current_size
                 if new_lines > 0:
-                    self._on_follow_new_lines(new_lines, mtime_str, ctime_str)
+                    self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
                 else:
                     self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
             except (OSError, RuntimeError, ValueError):
                 pass
         elif current_size < self.tab.last_file_size:
-            self._start_follow_reindex(current_size, current_inode)
+            self.start_follow_reindex(current_size, current_inode)
         else:
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
 
@@ -447,30 +446,30 @@ class FileController(QObject):
                 self.tab.load_window(at_line=last_start)
                 self.tab.text.verticalScrollBar().setValue(self.tab.text.verticalScrollBar().maximum())
 
-            self._follow_poll()
+            self.follow_poll()
         else:
             self.tab.refresh_status()
 
-    def _follow_poll(self) -> None:
+    def follow_poll(self) -> None:
         file_path = self.tab.file_path
         indexer = self.tab.indexer
         if not self.tab.follow_active or not file_path or not indexer:
             return
         if self.tab.follow_reindexing:
-            QTimer.singleShot(200, self._follow_poll)
+            QTimer.singleShot(200, self.follow_poll)
             return
         try:
             current_stat = Path(file_path).stat()
         except OSError:
-            QTimer.singleShot(200, self._follow_poll)
+            QTimer.singleShot(200, self.follow_poll)
             return
         current_size = current_stat.st_size
         current_inode = current_stat.st_ino
 
         if current_inode != self.tab.last_file_inode and self.tab.last_file_inode != 0:
             self.tab.follow_reindexing = True
-            self._start_follow_reindex(current_size, current_inode)
-            QTimer.singleShot(200, self._follow_poll)
+            self.start_follow_reindex(current_size, current_inode)
+            QTimer.singleShot(200, self.follow_poll)
             return
 
         mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(current_stat.st_mtime))
@@ -482,48 +481,48 @@ class FileController(QObject):
                 new_lines = indexer.update_from(current_size)
                 self.tab.last_file_size = current_size
                 if new_lines > 0:
-                    self._on_follow_new_lines(new_lines, mtime_str, ctime_str)
+                    self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
             except (OSError, RuntimeError, ValueError):
                 pass
         elif current_size < self.tab.last_file_size:
             next_poll = 200
             self.tab.follow_reindexing = True
-            self._start_follow_reindex(current_size, current_inode)
+            self.start_follow_reindex(current_size, current_inode)
         else:
             next_poll = 1000
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
-        QTimer.singleShot(next_poll, self._follow_poll)
+        QTimer.singleShot(next_poll, self.follow_poll)
 
-    def _start_follow_reindex(self, current_size: int, current_inode: int) -> None:
+    def start_follow_reindex(self, current_size: int, current_inode: int) -> None:
         file_path = self.tab.file_path
         if not file_path:
             return
 
-        self._stop_background_threads()
+        self.stop_background_threads()
         self.tab.follow_reindex_size = current_size
         self.tab.follow_reindex_inode = current_inode
 
         self._launch_indexer_worker(
             file_path,
-            on_finished=self._on_follow_reindex_slot,
-            on_error=self._on_follow_reindex_failed,
-            on_cleanup=self._on_follow_reindex_clear_flag,
+            on_finished=self.on_follow_reindex_slot,
+            on_error=self.on_follow_reindex_failed,
+            on_cleanup=self.on_follow_reindex_clear_flag,
         )
 
     @Slot(object)
-    def _on_follow_reindex_slot(self, idx: LineIndexer) -> None:
-        """Slot pośredniczący — odbiera idx z workera i woła _on_follow_reindex
+    def on_follow_reindex_slot(self, idx: LineIndexer) -> None:
+        """Slot pośredniczący — odbiera idx z workera i woła on_follow_reindex
         z zapamiętanymi parametrami."""
         size = self.tab.follow_reindex_size
         inode = self.tab.follow_reindex_inode
-        self._on_follow_reindex(idx, size, inode)
+        self.on_follow_reindex(idx, size, inode)
 
     @Slot()
-    def _on_follow_reindex_clear_flag(self) -> None:
+    def on_follow_reindex_clear_flag(self) -> None:
         """Czyści flagę follow_reindexing po zakończeniu reindex."""
         self.tab.follow_reindexing = False
 
-    def _on_follow_new_lines(self, new_line_count: int = 0, mtime_str: str = "", ctime_str: str = "") -> None:
+    def on_follow_new_lines(self, new_line_count: int = 0, mtime_str: str = "", ctime_str: str = "") -> None:
         indexer = self.tab.indexer
         if not indexer or indexer.line_count == 0:
             return
@@ -548,7 +547,7 @@ class FileController(QObject):
                 return
 
             self.tab.inc_pending_lines = 0
-            self._apply_follow_new_lines(mtime_str, ctime_str)
+            self.apply_follow_new_lines(mtime_str, ctime_str)
         else:
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
 
@@ -588,7 +587,7 @@ class FileController(QObject):
         inc_filter_worker.moveToThread(inc_filter_thread)
         inc_filter_thread.started.connect(inc_filter_worker.run)
 
-        inc_filter_worker.finished.connect(self._on_inc_finished_slot, Qt.ConnectionType.QueuedConnection)
+        inc_filter_worker.finished.connect(self.on_inc_finished_slot, Qt.ConnectionType.QueuedConnection)
         inc_filter_worker.finished.connect(inc_filter_thread.quit, Qt.ConnectionType.QueuedConnection)
         inc_filter_worker.finished.connect(inc_filter_worker.deleteLater, Qt.ConnectionType.QueuedConnection)
         inc_filter_thread.finished.connect(inc_filter_thread.deleteLater, Qt.ConnectionType.QueuedConnection)
@@ -597,7 +596,7 @@ class FileController(QObject):
         inc_filter_thread.start()
 
     @Slot(object)
-    def _on_inc_finished_slot(self, results_data: object) -> None:
+    def on_inc_finished_slot(self, results_data: object) -> None:
         new_total_lines = self.tab.inc_new_total_lines
         mtime_str = self.tab.inc_mtime_str
         ctime_str = self.tab.inc_ctime_str
@@ -638,7 +637,7 @@ class FileController(QObject):
                     filter_all_lines.or_words(inc_res_words)
                     has_new_filtered_lines = True
 
-            self._apply_follow_new_lines(mtime_str, ctime_str, force_reload=has_new_filtered_lines)
+            self.apply_follow_new_lines(mtime_str, ctime_str, force_reload=has_new_filtered_lines)
 
             # Jeśli w międzyczasie przybyły kolejne linie, uruchom kolejny worker dla oczekujących linii
             if self.tab.inc_pending_lines > 0 and self.tab.follow_active:
@@ -646,7 +645,7 @@ class FileController(QObject):
                 self.tab.inc_pending_lines = 0
                 self._start_incremental_filter(pending, mtime_str, ctime_str)
 
-    def _apply_follow_new_lines(self, mtime_str: str, ctime_str: str, force_reload: bool = False) -> None:
+    def apply_follow_new_lines(self, mtime_str: str, ctime_str: str, force_reload: bool = False) -> None:
         # Sprawdź czy ta zakładka jest aktywna w UI (dla kart w tle odraczamy ciężkie renderowanie)
         is_active = self.tab.main_window.tabs.currentWidget() == self.tab
         if not is_active:
@@ -688,7 +687,7 @@ class FileController(QObject):
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
 
     @Slot(object, int, int)
-    def _on_follow_reindex(self, idx: LineIndexer, new_size: int, new_inode: int) -> None:
+    def on_follow_reindex(self, idx: LineIndexer, new_size: int, new_inode: int) -> None:
         if self.tab.indexer is not None:
             try:
                 self.tab.indexer.close()
@@ -726,22 +725,5 @@ class FileController(QObject):
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
 
     @Slot(str)
-    def _on_follow_reindex_failed(self, _err: str) -> None:
+    def on_follow_reindex_failed(self, _err: str) -> None:
         self.tab.set_status(self.tab.t("st_follow_reindex_failed"))
-
-    # Publiczne aliasy metod kontrolera
-    on_index_progress = _on_index_progress
-    cancel_indexing = _cancel_indexing
-    close_index_progress = _close_index_progress
-    on_index_error = _on_index_error
-    on_index_done = _on_index_done
-    on_reindex_finished = _on_reindex_finished
-    on_reindex_after_save = _on_reindex_after_save
-    follow_poll = _follow_poll
-    start_follow_reindex = _start_follow_reindex
-    on_follow_reindex_slot = _on_follow_reindex_slot
-    on_follow_reindex_clear_flag = _on_follow_reindex_clear_flag
-    on_follow_new_lines = _on_follow_new_lines
-    apply_follow_new_lines = _apply_follow_new_lines
-    on_follow_reindex = _on_follow_reindex
-    on_follow_reindex_failed = _on_follow_reindex_failed

@@ -96,8 +96,7 @@ def test_cmd_reload_clears_edits_if_accepted(temp_log_file, tmp_path):
     assert tab is not None
 
     tab.file_path = path
-    # noinspection PyProtectedMember
-    tab._assigned_title = "mocked_title"
+    tab.assigned_title = "mocked_title"
     tab.edit_buffer.set(0, "Zmieniona linia")
     assert len(tab.edit_buffer) == 1
 
@@ -126,8 +125,7 @@ def test_qthread_survives_tab_closure(temp_log_file, tmp_path):
     tab = window.open_file_in_tab(path)
     assert tab is not None
 
-    # noinspection PyProtectedMember
-    thread = tab._indexer_thread
+    thread = tab.indexer_thread
     assert thread is not None
 
     # Upewniamy się, że został dodany do rejestru
@@ -255,3 +253,79 @@ def test_per_tab_filter_isolation(tmp_path, qtbot):
     assert t1.filter_results is not None
     assert len(t1.filter_results) == 5
     assert window.filter_entry.text() == "ERR-"
+
+
+def test_cmd_set_encoding_with_no_tabs(tmp_path):
+    """Zmiana globalnego kodowania działa również przy 0 otwartych kartach."""
+    window = _create_window(tmp_path, "enc_no_tabs.json")
+    try:
+        assert window.tabs.count() == 0
+        assert window.encoding == "utf-8"
+
+        window.cmd_set_encoding("cp1250")
+
+        assert window.encoding == "cp1250"
+        assert window.config.get("encoding") == "cp1250"
+
+        # Ponowne ustawienie tej samej wartości jest bezpiecznym no-op
+        window.cmd_set_encoding("cp1250")
+        assert window.encoding == "cp1250"
+    finally:
+        window.close()
+        window.deleteLater()
+        QtWidgets.QApplication.processEvents()
+
+
+def test_cmd_set_encoding_reindexes_all_tabs(tmp_path, qtbot):
+    """Zmiana globalnego kodowania aktualizuje config i reindeksuje wszystkie otwarte karty."""
+    window = _create_window(tmp_path, "enc_multi_tabs.json")
+    try:
+        file1 = tmp_path / "cp1250_1.log"
+        file2 = tmp_path / "cp1250_2.log"
+        sample1 = "linia 1: zażółć gęślą jaźń\n".encode("cp1250")
+        sample2 = "linia 2: Zażółć Gęślą Jaźń\n".encode("cp1250")
+        file1.write_bytes(sample1)
+        file2.write_bytes(sample2)
+
+        tab1 = window.open_file_in_tab(str(file1))
+        tab2 = window.open_file_in_tab(str(file2))
+        assert tab1 is not None
+        assert tab2 is not None
+        t1: LogTab = tab1
+        t2: LogTab = tab2
+
+        qtbot.waitUntil(lambda: t1.indexer is not None and t2.indexer is not None, timeout=3000)
+        old_idx1 = t1.indexer
+        old_idx2 = t2.indexer
+
+        with (
+            patch.object(t1, "start_reindex", wraps=t1.start_reindex) as spy1,
+            patch.object(t2, "start_reindex", wraps=t2.start_reindex) as spy2,
+        ):
+            window.cmd_set_encoding("cp1250")
+
+            assert spy1.call_count == 1
+            assert spy2.call_count == 1
+            assert window.encoding == "cp1250"
+            assert window.config.get("encoding") == "cp1250"
+            assert t1.encoding == "cp1250"
+            assert t2.encoding == "cp1250"
+
+            qtbot.waitUntil(
+                lambda: (
+                    t1.indexer is not None
+                    and t2.indexer is not None
+                    and t1.indexer is not old_idx1
+                    and t2.indexer is not old_idx2
+                ),
+                timeout=3000,
+            )
+
+        assert t1.indexer is not None
+        assert t2.indexer is not None
+        assert "zażółć gęślą jaźń" in t1.indexer.read_lines(0, 1)[0][1]
+        assert "Zażółć Gęślą Jaźń" in t2.indexer.read_lines(0, 1)[0][1]
+    finally:
+        window.close()
+        window.deleteLater()
+        QtWidgets.QApplication.processEvents()

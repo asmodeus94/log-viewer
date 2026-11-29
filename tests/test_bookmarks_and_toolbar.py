@@ -35,17 +35,18 @@ def _current_log_tab(window: LogViewerWindow) -> LogTab:
 
 
 def _place_cursor_on_block(window: LogViewerWindow, block_num: int) -> None:
-    cursor = QtGui.QTextCursor(window.text.document().findBlockByNumber(block_num))
-    window.text.setTextCursor(cursor)
+    tab = _current_log_tab(window)
+    cursor = QtGui.QTextCursor(tab.text.document().findBlockByNumber(block_num))
+    tab.text.setTextCursor(cursor)
     _process_events()
 
 
-# noinspection PyProtectedMember
 def _bookmark_block(window: LogViewerWindow, block_num: int, *, at_line: int = 0) -> None:
-    window._load_window(at_line=at_line)
+    tab = _current_log_tab(window)
+    tab.load_window(at_line=at_line)
     _process_events()
     _place_cursor_on_block(window, block_num)
-    window.cmd_toggle_bookmark()
+    tab.cmd_toggle_bookmark()
     _process_events()
 
 
@@ -62,9 +63,9 @@ def _apply_filter_with_context(
     tab.filter_active = True
     results_bs = Bitset.from_indices(array.array("Q", hit_indices), total_size)
     tab.filter_results = results_bs
-    tab._filter_context_after = context_after
+    tab.filter_context_after = context_after
     filter_all = results_bs.expand_context(context_after)
-    tab._on_filter_done(
+    tab.filter_controller.on_filter_done(
         (results_bs._size, results_bs._words, results_bs._total_count),
         set(),
         (filter_all._size, filter_all._words, filter_all._total_count),
@@ -93,7 +94,7 @@ def app_instance(tmp_path):
     tab = window._new_tab()
     idx = LineIndexer(test_file, encoding="utf-8")
     tab.file_path = test_file
-    tab._on_index_done(idx)
+    tab.file_controller.on_index_done(idx)
     _process_events()
 
     yield window, test_file
@@ -130,10 +131,11 @@ class TestBookmarkSingleLine:
     def test_toggle_no_selection(self, app_instance):
         """Bez selekcji — przełącza pojedynczą linię (zachowanie standardowe)."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 0)
 
-        assert len(window.bookmarks) == 1
-        assert 0 in window.bookmarks
+        assert len(tab.bookmarks) == 1
+        assert 0 in tab.bookmarks
 
     def test_toggle_with_selection_only_bookmarks_cursor_line(self, app_instance):
         """Selekcja 5 linii → Cmd+B dodaje TYLKO jedną zakładkę (linia kursora).
@@ -142,44 +144,45 @@ class TestBookmarkSingleLine:
         spowodować masowego zakładkowania.
         """
         window, _ = app_instance
-        # noinspection PyProtectedMember
-        window._load_window(at_line=0)
+        tab = _current_log_tab(window)
+        tab.load_window(at_line=0)
         _process_events()
 
-        _select_blocks(window.text, start_block=2, count=5)
-        assert window.text.textCursor().hasSelection()
+        _select_blocks(tab.text, start_block=2, count=5)
+        assert tab.text.textCursor().hasSelection()
 
-        window.cmd_toggle_bookmark()
+        tab.cmd_toggle_bookmark()
         _process_events()
 
-        assert len(window.bookmarks) == 1
-        assert window.bm_tree.topLevelItemCount() == 1
+        assert len(tab.bookmarks) == 1
+        assert tab.bm_tree.topLevelItemCount() == 1
 
     def test_toggle_clears_selection_after(self, app_instance):
         """Po Cmd+B selekcja Qt jest czyszczona — zapobiega wizualnemu myleniu
         z kolorem zakładki."""
         window, _ = app_instance
-        # noinspection PyProtectedMember
-        window._load_window(at_line=0)
+        tab = _current_log_tab(window)
+        tab.load_window(at_line=0)
         _process_events()
 
-        _select_blocks(window.text, start_block=2, count=5)
-        assert window.text.textCursor().hasSelection()
+        _select_blocks(tab.text, start_block=2, count=5)
+        assert tab.text.textCursor().hasSelection()
 
-        window.cmd_toggle_bookmark()
+        tab.cmd_toggle_bookmark()
         _process_events()
 
-        assert not window.text.textCursor().hasSelection()
+        assert not tab.text.textCursor().hasSelection()
 
     def test_toggle_off_after_on(self, app_instance):
         """Drugie Cmd+B na tej samej linii usuwa zakładkę."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 0)
-        assert len(window.bookmarks) == 1
+        assert len(tab.bookmarks) == 1
 
         window.cmd_toggle_bookmark()
         _process_events()
-        assert len(window.bookmarks) == 0
+        assert len(tab.bookmarks) == 0
 
 
 # =============================================================================
@@ -191,116 +194,121 @@ class TestBookmarkPanelDelete:
     def test_bm_tree_extended_selection(self, app_instance):
         """Drzewo zakładek ma tryb ExtendedSelection (multi-selekcja)."""
         window, _ = app_instance
-        assert window.bm_tree.selectionMode() == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        tab = _current_log_tab(window)
+        assert tab.bm_tree.selectionMode() == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
 
     def test_delete_button_exists(self, app_instance):
         """Przycisk usuwania istnieje i jest podłączony."""
         window, _ = app_instance
-        assert hasattr(window, "btn_del_bookmarks")
-        assert window.btn_del_bookmarks is not None
-        assert hasattr(window, "_delete_selected_bookmarks")
+        tab = _current_log_tab(window)
+        assert hasattr(tab, "btn_del_bookmarks")
+        assert tab.btn_del_bookmarks is not None
+        assert hasattr(tab.bookmark_controller, "delete_selected_bookmarks")
 
     def test_delete_selected_bookmark(self, app_instance):
         """Zaznaczenie jednego wpisu + delete → usuwa tylko ten jeden."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _process_events()
 
         # Dodaj 5 zakładek
         for fl in (10, 20, 30, 40, 50):
-            window.bookmarks[fl] = None
-        # noinspection PyProtectedMember
-        window._refresh_bookmarks_tree()
-        assert window.bm_tree.topLevelItemCount() == 5
+            tab.bookmarks[fl] = None
+        tab.refresh_bookmarks_tree()
+        assert tab.bm_tree.topLevelItemCount() == 5
 
         # Zaznacz jeden (drugi z góry = linia 20)
-        window.bm_tree.setCurrentItem(window.bm_tree.topLevelItem(1))
+        item = tab.bm_tree.topLevelItem(1)
+        assert item is not None
+        tab.bm_tree.setCurrentItem(item)
         _process_events()
 
-        selected = window.bm_tree.selectedItems()
+        selected = tab.bm_tree.selectedItems()
         assert len(selected) == 1
 
-        # noinspection PyProtectedMember
-        window._delete_selected_bookmarks()
+        tab.bookmark_controller.delete_selected_bookmarks()
         _process_events()
 
-        assert len(window.bookmarks) == 4
-        assert 20 not in window.bookmarks
+        assert len(tab.bookmarks) == 4
+        assert 20 not in tab.bookmarks
         for fl in (10, 30, 40, 50):
-            assert fl in window.bookmarks
+            assert fl in tab.bookmarks
 
     def test_delete_multiple_selected(self, app_instance):
         """Multi-selekcja 3 wpisów + delete → usuwa wszystkie 3."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _process_events()
 
         for fl in (10, 20, 30, 40, 50):
-            window.bookmarks[fl] = None
-        # noinspection PyProtectedMember
-        window._refresh_bookmarks_tree()
+            tab.bookmarks[fl] = None
+        tab.refresh_bookmarks_tree()
 
         # Zaznacz 3 pierwsze
-        window.bm_tree.clearSelection()
+        tab.bm_tree.clearSelection()
         for i in range(3):
-            window.bm_tree.topLevelItem(i).setSelected(True)
+            item = tab.bm_tree.topLevelItem(i)
+            assert item is not None
+            item.setSelected(True)
         _process_events()
-        assert len(window.bm_tree.selectedItems()) == 3
+        assert len(tab.bm_tree.selectedItems()) == 3
 
-        # noinspection PyProtectedMember
-        window._delete_selected_bookmarks()
+        tab.bookmark_controller.delete_selected_bookmarks()
         _process_events()
 
-        assert len(window.bookmarks) == 2
+        assert len(tab.bookmarks) == 2
         for fl in (10, 20, 30):
-            assert fl not in window.bookmarks
+            assert fl not in tab.bookmarks
         for fl in (40, 50):
-            assert fl in window.bookmarks
+            assert fl in tab.bookmarks
 
     def test_delete_auto_selects_next(self, app_instance):
         """Po usunięciu zaznaczenie przesuwa się na następny element (IDE-style)."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _process_events()
 
         for fl in (10, 20, 30, 40, 50):
-            window.bookmarks[fl] = None
-        # noinspection PyProtectedMember
-        window._refresh_bookmarks_tree()
+            tab.bookmarks[fl] = None
+        tab.refresh_bookmarks_tree()
 
         # Zaznacz drugi element (linia 20, indeks 1)
-        window.bm_tree.setCurrentItem(window.bm_tree.topLevelItem(1))
+        item = tab.bm_tree.topLevelItem(1)
+        assert item is not None
+        tab.bm_tree.setCurrentItem(item)
         _process_events()
 
-        # noinspection PyProtectedMember
-        window._delete_selected_bookmarks()
+        tab.bookmark_controller.delete_selected_bookmarks()
         _process_events()
 
-        selected = window.bm_tree.selectedItems()
+        selected = tab.bm_tree.selectedItems()
         assert len(selected) == 1, "Next item should be selected after deletion"
         assert selected[0].data(0, QtCore.Qt.ItemDataRole.UserRole) == 30
 
     def test_delete_with_no_selection_is_noop(self, app_instance):
         """Usuwanie bez zaznaczenia nie crashuje i nic nie usuwa."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _process_events()
 
-        window.bookmarks[10] = None
-        window.bookmarks[20] = None
-        # noinspection PyProtectedMember
-        window._refresh_bookmarks_tree()
-        window.bm_tree.clearSelection()
+        tab.bookmarks[10] = None
+        tab.bookmarks[20] = None
+        tab.refresh_bookmarks_tree()
+        tab.bm_tree.clearSelection()
 
-        # noinspection PyProtectedMember
-        window._delete_selected_bookmarks()
+        tab.bookmark_controller.delete_selected_bookmarks()
         _process_events()
 
-        assert len(window.bookmarks) == 2
+        assert len(tab.bookmarks) == 2
 
     def test_edits_delete_button_exists(self, app_instance):
         """Panel edycji też ma przycisk usuwania (spójność UX)."""
         window, _ = app_instance
-        assert hasattr(window, "btn_del_edits")
-        assert hasattr(window, "_delete_selected_edits")
+        tab = _current_log_tab(window)
+        assert hasattr(tab, "btn_del_edits")
+        assert hasattr(tab.bookmark_controller, "delete_selected_edits")
         # Edycje też ExtendedSelection dla spójności
-        assert window.ed_tree.selectionMode() == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        assert tab.ed_tree.selectionMode() == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
 
 
 # =============================================================================
@@ -344,10 +352,10 @@ class TestCurrentLineHighlightAndFormatting:
     def test_current_line_extra_selection_active(self, app_instance):
         """Po załadowaniu okna lista ExtraSelections zawiera bieżącą linię."""
         window, _ = app_instance
-        # noinspection PyProtectedMember
-        window._load_window(at_line=0)
+        tab = _current_log_tab(window)
+        tab.load_window(at_line=0)
         _process_events()
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
         assert len(sels) >= 1
         # Bieżąca linia jest ostatnią selekcją i ma FullWidthSelection.
         cur = sels[-1]
@@ -361,10 +369,11 @@ class TestCurrentLineHighlightAndFormatting:
         linie nigdy nie dostają zielonego tła.
         """
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 5)
 
         bookmark_color = QtGui.QColor(window.theme["bookmark"]).name()
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
         bookmark_blocks = {
             s.cursor.blockNumber() for s in sels if s.format.background().color().name() == bookmark_color
         }
@@ -381,10 +390,11 @@ class TestCurrentLineHighlightAndFormatting:
         tła charFormat).
         """
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 0)
 
         bookmark_color = QtGui.QColor(window.theme["bookmark"]).name()
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
         bookmark_bg_found = any(
             sel.format.background().color().name() == bookmark_color and sel.cursor.blockNumber() == 0 for sel in sels
         )
@@ -397,37 +407,39 @@ class TestCurrentLineHighlightAndFormatting:
     def test_toggle_bookmark_clears_selection(self, app_instance):
         """Cmd+B czyści selekcję Qt (nie zostawia szarego paska)."""
         window, _ = app_instance
-        # noinspection PyProtectedMember
-        window._load_window(at_line=0)
+        tab = _current_log_tab(window)
+        tab.load_window(at_line=0)
         _process_events()
 
         # Zaznacz kilka linii
-        _select_blocks(window.text, start_block=2, count=3)
-        assert window.text.textCursor().hasSelection()
+        _select_blocks(tab.text, start_block=2, count=3)
+        assert tab.text.textCursor().hasSelection()
 
         window.cmd_toggle_bookmark()
         _process_events()
 
-        assert not window.text.textCursor().hasSelection()
+        assert not tab.text.textCursor().hasSelection()
 
     def test_toggle_bookmark_preserves_cursor_line(self, app_instance):
         """Po Cmd+B kursor zostaje w tej samej linii (nie skacze na początek)."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 10)
 
         # Kursor nadal w linii 10
-        assert window.text.textCursor().blockNumber() == 10
+        assert tab.text.textCursor().blockNumber() == 10
 
     def test_current_line_does_not_cover_bookmark(self, app_instance):
         """Kluczowa poprawka: gdy kursor jest na linii z zakładką, widać
         zielone tło zakładki, a szare current_line NIE jest dokładane
         (nie przykrywa zakładki)."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 7)
 
         bookmark_color = QtGui.QColor(window.theme["bookmark"]).name()
         current_color = QtGui.QColor(window.theme["current_line"]).name()
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
 
         bookmark_sel_exists = any(
             s.cursor.blockNumber() == 7 and s.format.background().color().name() == bookmark_color for s in sels
@@ -442,13 +454,14 @@ class TestCurrentLineHighlightAndFormatting:
     def test_current_line_shows_on_normal_line(self, app_instance):
         """Gdy kursor jest na linii BEZ zakładki, current_line się pokazuje."""
         window, _ = app_instance
+        tab = _current_log_tab(window)
         _bookmark_block(window, 7)
 
         # Przesuń kursor na linię 8 (bez zakładki)
         _place_cursor_on_block(window, 8)
 
         current_color = QtGui.QColor(window.theme["current_line"]).name()
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
         current_sel_exists = any(
             s.cursor.blockNumber() == 8 and s.format.background().color().name() == current_color for s in sels
         )
@@ -480,25 +493,23 @@ class TestEditLineAfterScroll:
             tab = window._new_tab()
             idx = LineIndexer(test_file, encoding="utf-8")
             tab.file_path = test_file
-            # noinspection PyProtectedMember
-            tab._on_index_done(idx)
+            tab.file_controller.on_index_done(idx)
             _process_events()
 
-            # noinspection PyProtectedMember
-            window._highlight_and_scroll(0)
+            tab.viewport_controller.highlight_and_scroll(0)
             _process_events()
-            assert window.text.textCursor().blockNumber() == 0
+            assert tab.text.textCursor().blockNumber() == 0
 
-            sb = window.text.verticalScrollBar()
+            sb = tab.text.verticalScrollBar()
             sb.setValue(sb.maximum())  # przewiń na sam dół
             _process_events()
 
-            fvb = window.text.firstVisibleBlock()
+            fvb = tab.text.firstVisibleBlock()
             assert fvb.blockNumber() > 0, "firstVisibleBlock should be > 0 after scrolling"
 
-            cursor = window.text.textCursor()
-            cursor_rect = window.text.cursorRect(cursor)
-            viewport_rect = window.text.viewport().rect()
+            cursor = tab.text.textCursor()
+            cursor_rect = tab.text.cursorRect(cursor)
+            viewport_rect = tab.text.viewport().rect()
             if not viewport_rect.contains(cursor_rect.topLeft()):
                 cursor = QtGui.QTextCursor(fvb)
             widget_line = cursor.blockNumber()
@@ -536,13 +547,11 @@ class TestFilterContext:
         _apply_filter_with_context(tab, [10, 20, 30], 2)
 
         assert tab.filter_results is not None
-        # noinspection PyProtectedMember
-        assert tab._filter_all_lines is not None
-        # noinspection PyProtectedMember
-        assert set(tab._filter_all_lines) - set(tab.filter_results) == {11, 12, 21, 22, 31, 32}
+        assert tab.filter_all_lines is not None
+        assert set(tab.filter_all_lines) - set(tab.filter_results) == {11, 12, 21, 22, 31, 32}
 
     def test_build_filter_context_zero_means_disabled(self, app_instance):
-        """_filter_context_after=0 → brak linii kontekstu."""
+        """filter_context_after=0 → brak linii kontekstu."""
         window, _ = app_instance
         tab = _current_log_tab(window)
         _apply_filter_with_context(tab, [10], 0, matched_texts={10: "x"}, hit_set={10})
@@ -554,25 +563,20 @@ class TestFilterContext:
         tab = _current_log_tab(window)
         _apply_filter_with_context(tab, [10, 11], 2)
         assert tab.filter_results is not None
-        # noinspection PyProtectedMember
-        assert tab._filter_all_lines is not None
-        # noinspection PyProtectedMember
-        assert set(tab._filter_all_lines) - set(tab.filter_results) == {12, 13}
+        assert tab.filter_all_lines is not None
+        assert set(tab.filter_all_lines) - set(tab.filter_results) == {12, 13}
 
     def test_clear_filter_clears_context(self, app_instance):
         """cmd_clear_filter czyści filter_context_lines."""
         window, _ = app_instance
         tab = _current_log_tab(window)
         _apply_filter_with_context(tab, [10, 20], 1)
-        # noinspection PyProtectedMember
-        assert tab._filter_all_lines is not None
-        # noinspection PyProtectedMember
-        assert len(tab._filter_all_lines) > 1
+        assert tab.filter_all_lines is not None
+        assert len(tab.filter_all_lines) > 1
 
         tab.cmd_clear_filter(silent=True)
         assert tab.filter_context_lines == set()
-        # noinspection PyProtectedMember
-        assert tab._filter_context_after == 0
+        assert tab.filter_context_after == 0
 
     def test_filter_line_numbers_show_real_file_lines(self, app_instance):
         """W trybie filtra numery linii (line_map) pokazują prawdziwe numery
@@ -582,8 +586,7 @@ class TestFilterContext:
         tab = _current_log_tab(window)
 
         _apply_filter_with_context(tab, [10, 20, 30], 2)
-        # noinspection PyProtectedMember
-        tab._load_window(at_line=0)
+        tab.load_window(at_line=0)
         _process_events()
 
         expected = [10, 11, 12, 20, 21, 22, 30, 31, 32]
@@ -596,8 +599,7 @@ class TestFilterContext:
         tab = _current_log_tab(window)
 
         _apply_filter_with_context(tab, [5], 2)
-        # noinspection PyProtectedMember
-        tab._load_window(at_line=0)
+        tab.load_window(at_line=0)
         _process_events()
 
         highlight_color = QtGui.QColor(tab.theme["highlight"]).name()
@@ -665,32 +667,35 @@ class TestIndexingProgress:
         assert worker.is_cancelled() is True
 
     def test_logtab_has_progress_method_not_lambda(self):
-        """LogTab._on_index_progress MUSI być metodą (nie lambdą)."""
-        assert hasattr(LogTab, "_on_index_progress"), (
-            "LogTab musi mieć metodę _on_index_progress (nie lambdę) — "
+        """FileController.on_index_progress MUSI być metodą (nie lambdą)."""
+        from log_viewer.controllers.tab_file_controller import FileController
+
+        assert hasattr(FileController, "on_index_progress"), (
+            "FileController musi mieć metodę on_index_progress (nie lambdę) — "
             "Qt QueuedConnection wymaga picklowalnego odbiorcy"
         )
         import inspect
 
-        # noinspection PyProtectedMember
-        assert inspect.isfunction(LogTab._on_index_progress), "_on_index_progress musi być metodą klasową"
+        assert inspect.isfunction(FileController.on_index_progress), "on_index_progress musi być metodą klasową"
 
     def test_logtab_has_reindex_slots(self):
-        """LogTab ma sloty _on_reindex_finished, _on_follow_reindex_slot,
-        _on_follow_reindex_clear_flag — bezpośrednio metody (nie lambdy)."""
+        """FileController ma sloty on_reindex_finished, on_follow_reindex_slot,
+        on_follow_reindex_clear_flag — bezpośrednio metody (nie lambdy)."""
         import inspect
 
+        from log_viewer.controllers.tab_file_controller import FileController
+
         for name in (
-            "_on_reindex_finished",
-            "_on_follow_reindex_slot",
-            "_on_follow_reindex_clear_flag",
-            "_on_index_progress",
-            "_on_index_done",
-            "_on_index_error",
-            "_close_index_progress",
+            "on_reindex_finished",
+            "on_follow_reindex_slot",
+            "on_follow_reindex_clear_flag",
+            "on_index_progress",
+            "on_index_done",
+            "on_index_error",
+            "close_index_progress",
         ):
-            assert hasattr(LogTab, name), f"LogTab musi mieć metodę {name}"
-            assert inspect.isfunction(getattr(LogTab, name)), f"{name} musi być metodą klasową (nie lambdą)"
+            assert hasattr(FileController, name), f"FileController musi mieć metodę {name}"
+            assert inspect.isfunction(getattr(FileController, name)), f"{name} musi być metodą klasową (nie lambdą)"
 
     def test_parallel_indexing_can_be_cancelled(self):
         """Anulowanie ustawia cancel_event — _build_parallel przerywa."""
@@ -815,25 +820,24 @@ class TestLineNumberAreaBookmarks:
     def test_line_number_area_set_bookmarks(self, app_instance):
         """LineNumberArea zapamiętuje zbiór zakładek i odświeża widok."""
         window, _ = app_instance
-        window.text.set_bookmarks({0, 5, 10})
+        tab = _current_log_tab(window)
+        tab.text.set_bookmarks({0, 5, 10})
         # noinspection PyProtectedMember
-        assert window.text._line_number_area._bookmarks == {0, 5, 10}
+        assert tab.text._line_number_area._bookmarks == {0, 5, 10}
 
 
 class TestSearchHighlightColor:
     def test_search_active_color_distinct_from_filter(self, app_instance):
         """Aktywny wynik wyszukiwania używa koloru search_active (#ff8c00), który różni się od koloru filtra."""
         window, _ = app_instance
-        # noinspection PyProtectedMember
-        orange_color = QtGui.QColor(window._theme_colors["search_active"]).name()
-        # noinspection PyProtectedMember
-        yellow_color = QtGui.QColor(window._theme_colors["highlight"]).name()
+        tab = _current_log_tab(window)
+        orange_color = QtGui.QColor(tab.theme_colors["search_active"]).name()
+        yellow_color = QtGui.QColor(tab.theme_colors["highlight"]).name()
 
         assert orange_color != yellow_color, "Active search result color should differ from filter color"
 
-        # noinspection PyProtectedMember
-        window._highlight_and_scroll(0)
-        sels = window.text.extraSelections()
+        tab.viewport_controller.highlight_and_scroll(0)
+        sels = tab.text.extraSelections()
 
         has_orange_sel = any(s.format.background().color().name() == orange_color for s in sels)
         assert has_orange_sel, "Search result should have orange background (search_active)"

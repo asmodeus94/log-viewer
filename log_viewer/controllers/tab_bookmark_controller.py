@@ -101,25 +101,17 @@ class BookmarkController(QObject):
         """Odświeża drzewo zakładek w panelu bocznym."""
         self._populate_line_tree(self.tab.bm_tree, self.tab.bookmarks.keys())
 
-    _refresh_bookmarks_tree = refresh_bookmarks_tree
-
     def refresh_edits_tree(self) -> None:
         """Odświeża drzewo edycji w panelu bocznym."""
         self._populate_line_tree(self.tab.ed_tree, self.tab.edit_buffer.keys())
-
-    _refresh_edits_tree = refresh_edits_tree
 
     def goto_bookmark(self) -> None:
         """Przechodzi do wybranej w drzewie zakładki."""
         self._goto_tree_current_item(self.tab.bm_tree)
 
-    _goto_bookmark = goto_bookmark
-
     def goto_edit(self) -> None:
         """Przechodzi do wybranej w drzewie zmodyfikowanej linii."""
         self._goto_tree_current_item(self.tab.ed_tree)
-
-    _goto_edit = goto_edit
 
     def delete_selected_bookmarks(self) -> None:
         """Usuwa wszystkie zaznaczone w drzewie Zakładki.
@@ -142,8 +134,6 @@ class BookmarkController(QObject):
             self.tab.set_status(self.tab.t("msg_bookmarks_removed").format(n=removed))
             self._restore_tree_selection(self.tab.bm_tree, first_selected_idx)
 
-    _delete_selected_bookmarks = delete_selected_bookmarks
-
     def delete_selected_edits(self) -> None:
         """Usuwa wszystkie zaznaczone w drzewie Edycje (czyści bufor dla nich).
 
@@ -163,8 +153,6 @@ class BookmarkController(QObject):
             self.tab.refresh_status()
             self.tab.set_status(self.tab.t("msg_edits_removed").format(n=removed))
             self._restore_tree_selection(self.tab.ed_tree, first_selected_idx)
-
-    _delete_selected_edits = delete_selected_edits
 
     def cmd_next_bookmark(self) -> None:
         """Nawiguje do kolejnej zakładki po aktualnej linii."""
