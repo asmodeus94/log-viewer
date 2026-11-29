@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from log_viewer.bitset import Bitset
 from log_viewer.config import UserConfig
+from log_viewer.controllers.tab_file_controller import FileController
 from log_viewer.indexer import LineIndexer
 from log_viewer.log_tab import LogTab
 from log_viewer.main_window import LogViewerWindow
@@ -24,7 +25,6 @@ def _pump_events(iterations: int = 50, sleep_sec: float = 0.01) -> None:
             time.sleep(sleep_sec)
 
 
-# noinspection PyProtectedMember
 def _setup_tab_with_manual_indexer(window: LogViewerWindow, file_path: str) -> tuple[LogTab, LineIndexer]:
     with patch("log_viewer.controllers.tab_file_controller.FileController.open_file"):
         tab = window.open_file_in_tab(file_path)
@@ -37,7 +37,6 @@ def _setup_tab_with_manual_indexer(window: LogViewerWindow, file_path: str) -> t
     return tab, indexer
 
 
-# noinspection PyProtectedMember
 def _append_and_trigger_follow(tab: LogTab, indexer: LineIndexer, file_path: str, payload: bytes) -> int:
     with open(file_path, "ab") as f:
         f.write(payload)
@@ -343,4 +342,64 @@ def test_reindex_after_save_resets_search_and_reapplies_filter(tmp_path):
             assert list(tab.filter_results) == [1, 2]
             assert tab.line_map == [1, 2]
     finally:
+        _cleanup_window(window)
+
+
+def test_async_incremental_prevents_duplicate_and_cancels_on_truncate(tmp_path):
+    """Aktywny IncrementalIndexWorker blokuje duplikację w _handle_file_growth oraz jest anulowany przy obcięciu pliku."""
+    import threading
+
+    from log_viewer.helpers import ASYNC_UPDATE_THRESHOLD_BYTES
+
+    _ = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    cfg = UserConfig(config_path=str(tmp_path / "async_edge.json"))
+    window = LogViewerWindow(config=cfg)
+    tf_path = tmp_path / "async_edge.log"
+    tf_path.write_bytes(b"line 0\nline 1\n")
+    file_path = str(tf_path)
+
+    gate = threading.Event()
+    try:
+        tab, indexer = _setup_tab_with_manual_indexer(window, file_path)
+        tab.last_file_inode = tf_path.stat().st_ino
+        orig_update_from = indexer.update_from
+
+        def blocking_update(*args, **kwargs):
+            gate.wait(timeout=3.0)
+            return orig_update_from(*args, **kwargs)
+
+        file_ctrl: FileController = tab.file_controller
+        with patch.object(indexer, "update_from", side_effect=blocking_update):
+            big_payload = b"x" * (ASYNC_UPDATE_THRESHOLD_BYTES + 128) + b"\n"
+            with open(file_path, "ab") as f:
+                f.write(big_payload)
+            big_size = tf_path.stat().st_size
+
+            with patch.object(
+                file_ctrl, "_start_incremental_index", wraps=file_ctrl._start_incremental_index
+            ) as start_spy:
+                file_ctrl._handle_file_growth(indexer, big_size, "now", "now")
+                assert start_spy.call_count == 1
+                worker_ref = tab.inc_index_worker
+                assert worker_ref is not None
+                assert file_ctrl._is_inc_index_running() is True
+
+                # Kolejne wywołanie _handle_file_growth podczas pracy workera nie uruchamia drugiego wątku
+                file_ctrl._handle_file_growth(indexer, big_size + 50, "now", "now")
+                assert start_spy.call_count == 1
+
+            # Obcięcie pliku w trakcie aktywnego workera powinno anulować worker i uruchomić start_follow_reindex
+            tf_path.write_bytes(b"truncated\n")
+            tab.last_file_size = big_size
+            with patch.object(file_ctrl, "start_follow_reindex", wraps=file_ctrl.start_follow_reindex) as reindex_spy:
+                gate.set()
+                file_ctrl._check_for_updates_once()
+                assert reindex_spy.call_count == 1
+                assert worker_ref.is_cancelled() is True
+
+            _pump_events(iterations=40, sleep_sec=0.01)
+            assert tab.indexer is not None
+            assert tab.indexer.line_count == 1
+    finally:
+        gate.set()
         _cleanup_window(window)

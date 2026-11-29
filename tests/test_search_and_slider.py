@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from log_viewer.bitset import Bitset
 from log_viewer.config import UserConfig
+from log_viewer.controllers.tab_search_controller import SearchController
 from log_viewer.indexer import LineIndexer
 from log_viewer.log_tab import LogTab
 from log_viewer.main_window import LogViewerWindow
@@ -32,7 +33,6 @@ class _CountingIndexer:
         return [(start, self._template.format(start=start, calls=self.calls))]
 
 
-# noinspection PyProtectedMember
 def _run_search_and_wait(window: LogViewerWindow, pattern: str = "hello") -> None:
     tab = window.tabs.currentWidget()
     assert isinstance(tab, LogTab)
@@ -174,13 +174,9 @@ class TestSearchResultsModel:
     def test_bitset_results_performance_and_operations(self):
         """Weryfikacja, że SearchResultsModel obsługuje Bitset bez konwersji do list i działa błyskawicznie."""
         bs = Bitset(1_000_000)
-        # noinspection PyProtectedMember
         words = array.array("Q", [0xAAAAAAAAAAAAAAAA] * bs._num_words)
-        # noinspection PyProtectedMember
         bs._words = words
-        # noinspection PyProtectedMember
         bs._counts = None
-        # noinspection PyProtectedMember
         bs._total_count = -1
 
         model = SearchResultsModel()
@@ -190,7 +186,6 @@ class TestSearchResultsModel:
 
         # Ustawienie wyników musi być natychmiastowe (O(1), bez freeze)
         assert elapsed < 0.1
-        # noinspection PyProtectedMember
         assert isinstance(model._all_results, Bitset)
         assert model.rowCount() == 1000
         assert model.canFetchMore()
@@ -246,27 +241,23 @@ class TestSearchResultsModel:
 
         # Clear cache explicitly
         model.clear_cache()
-        # noinspection PyProtectedMember
         assert len(model._line_cache) == 0
         model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DisplayRole)
         assert indexer.calls == 2
 
         # Invalidate via set_results
         model.set_results([42], indexer=indexer)
-        # noinspection PyProtectedMember
         assert len(model._line_cache) == 0
         model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DisplayRole)
         assert indexer.calls == 3
 
         # Invalidate via clear
         model.clear()
-        # noinspection PyProtectedMember
         assert len(model._line_cache) == 0
 
     def test_lru_cache_eviction(self):
         indexer = _CountingIndexer()
         model = SearchResultsModel()
-        # noinspection PyProtectedMember
         model._max_cache_size = 2
         model.set_results([100, 200, 300], indexer=indexer)
 
@@ -278,7 +269,6 @@ class TestSearchResultsModel:
         # Read 300 (evicts 100, cache: [200, 300])
         model.data(model.index(2, 0), QtCore.Qt.ItemDataRole.DisplayRole)
         assert indexer.calls == 3
-        # noinspection PyProtectedMember
         assert 100 not in model._line_cache
 
         # Read 200 (hit, moves 200 to end: [300, 200])
@@ -288,8 +278,86 @@ class TestSearchResultsModel:
         # Read 100 (miss, re-reads, evicts 300: [200, 100])
         model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DisplayRole)
         assert indexer.calls == 4
-        # noinspection PyProtectedMember
         assert 300 not in model._line_cache
+
+    def test_prefetch_window_batches_specific_lines_and_bidirectional_for_compressed(self):
+        class _SpecificCountingIndexer:
+            def __init__(self, compressed: bool) -> None:
+                self.is_compressed = compressed
+                self.specific_calls = 0
+
+            def read_specific_lines(self, targets: list[int]) -> list[tuple[int, str]]:
+                self.specific_calls += 1
+                return [(ln, f"line content {ln}") for ln in targets]
+
+        # 1. Archiwum skompresowane: prefetch dwukierunkowy wokół wiersza 40
+        comp_idx = _SpecificCountingIndexer(compressed=True)
+        model_comp = SearchResultsModel()
+        model_comp.set_results(list(range(120)), indexer=comp_idx)
+
+        val_mid = model_comp.data(model_comp.index(40, 0), QtCore.Qt.ItemDataRole.DisplayRole)
+        assert "line content 40" in val_mid
+        assert comp_idx.specific_calls == 1
+
+        # Przewijanie w górę i w dół w obrębie buforowanego okna nie generuje nowych odczytów
+        for r in range(30, 56):
+            val = model_comp.data(model_comp.index(r, 0), QtCore.Qt.ItemDataRole.DisplayRole)
+            assert f"line content {r}" in val
+        assert comp_idx.specific_calls == 1
+
+        # 2. Zwykły plik: prefetch w przód
+        plain_idx = _SpecificCountingIndexer(compressed=False)
+        model_plain = SearchResultsModel()
+        model_plain.set_results(list(range(100)), indexer=plain_idx)
+        model_plain.data(model_plain.index(0, 0), QtCore.Qt.ItemDataRole.DisplayRole)
+        assert plain_idx.specific_calls == 1
+        for r in range(1, 20):
+            val = model_plain.data(model_plain.index(r, 0), QtCore.Qt.ItemDataRole.DisplayRole)
+            assert f"line content {r}" in val
+        assert plain_idx.specific_calls == 1
+
+    def test_sync_results_incremental_signals_without_reset(self):
+        bs = Bitset(100)
+        model = SearchResultsModel()
+        model.set_results(bs)
+
+        resets: list[int] = []
+        inserted: list[tuple[int, int]] = []
+        removed: list[tuple[int, int]] = []
+        changed: list[tuple[int, int]] = []
+
+        model.modelAboutToBeReset.connect(lambda: resets.append(1))
+        model.rowsInserted.connect(lambda _p, first, last: inserted.append((first, last)))
+        model.rowsRemoved.connect(lambda _p, first, last: removed.append((first, last)))
+        model.dataChanged.connect(
+            lambda top_left, bottom_right, _roles=None: changed.append((top_left.row(), bottom_right.row()))
+        )
+
+        # 1. Pierwsze trafienia na późniejszych liniach
+        bs.update_indices([50, 60])
+        model.sync_results(emit_data_changed=True)
+        assert resets == []
+        assert inserted == [(0, 1)]
+        assert model.rowCount() == 2
+
+        # 2. Późniejszy chunk dodaje trafienia przed istniejącymi (imap_unordered)
+        bs.update_indices([10, 20])
+        model.sync_results(emit_data_changed=True)
+        assert resets == []
+        assert inserted[-1] == (2, 3)
+        assert changed[-1] == (0, 1)
+        assert model.get_line_no(0) == 10
+        assert model.rowCount() == 4
+
+        # 3. Zmniejszenie liczby wyników bezpiecznie emituje rowsRemoved
+        smaller = Bitset(100)
+        smaller.update_indices([77])
+        model.sync_results(smaller, emit_data_changed=True)
+        assert resets == []
+        assert removed == [(1, 3)]
+        assert changed[-1] == (0, 0)
+        assert model.rowCount() == 1
+        assert model.get_line_no(0) == 77
 
 
 class TestSearchFlow:
@@ -478,3 +546,77 @@ class TestSearchFlow:
         assert line_map_start is not None
         assert line_map_start[0] == filter_lines[0]
         assert tab.text.textCursor().position() == 0
+
+    def test_search_progress_syncs_incrementally_and_skips_negate(self, app_instance):
+        window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
+        assert tab.search_model is not None
+
+        resets: list[int] = []
+        tab.search_model.modelAboutToBeReset.connect(lambda: resets.append(1))
+
+        # 1. Tryb standardowy (negate=False): aktualizacje przyrostowe nie resetują modelu
+        tab.last_search_negate = False
+        tab.search_results_all = Bitset(500)
+        tab.search_results = tab.search_results_all
+        tab.search_model.set_results(tab.search_results_all, indexer=tab.indexer)
+        resets.clear()
+
+        tab.search_controller._search_hits_count = 0
+        tab.search_controller._last_search_model_update = 0.0
+        tab.search_controller.on_search_progress(25.0, 2, "search", [100, 120])
+        assert resets == []
+        assert tab.search_model.rowCount() == 2
+
+        tab.search_controller._last_search_model_update = 0.0
+        tab.search_controller.on_search_progress(50.0, 4, "search", [10, 20])
+        assert resets == []
+        assert tab.search_model.rowCount() == 4
+        assert tab.search_model.get_line_no(0) == 10
+
+        # 2. Tryb negate=True: on_search_progress pomija niezanegowane trafienia w modelu
+        tab.last_search_negate = True
+        tab.search_results_all = Bitset(500)
+        tab.search_results = tab.search_results_all
+        tab.search_model.set_results(tab.search_results_all, indexer=tab.indexer)
+        tab.search_controller._last_search_model_update = 0.0
+        tab.search_controller.on_search_progress(50.0, 2, "search", [1, 2])
+        assert tab.search_model.rowCount() == 0
+
+    def test_search_finished_preserves_user_scroll_and_selection(self, app_instance):
+        window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
+        assert tab.search_model is not None
+
+        # Zasymuluj wyniki podczas wyszukiwania i przewinięcie listy przez użytkownika
+        tab.search_results_all = Bitset.from_indices(array.array("Q", range(50, 350)), 500)
+        tab.search_results = tab.search_results_all
+        tab.search_model.set_results(tab.search_results_all, indexer=tab.indexer)
+        window.resize(800, 600)
+        window.show()
+        tab.search_results_view.resize(260, 120)
+        tab.search_results_view.doItemsLayout()
+        QtWidgets.QApplication.processEvents()
+
+        scrollbar = tab.search_results_view.verticalScrollBar()
+        assert scrollbar.maximum() > 5
+        target_scroll = min(15, scrollbar.maximum())
+        scrollbar.setValue(target_scroll)
+        # Użytkownik kliknął/zaznaczył wiersz odpowiadający linii 60 (indeks 10)
+        tab.search_result_index = 10
+
+        # Końcowy Bitset ma dodatkowe trafienia przed linią 50 (np. linie 10 i 20 z późniejszego chunku)
+        final_bs = Bitset.from_indices(array.array("Q", [10, 20, *range(50, 350)]), 500)
+        raw_payload = final_bs.to_raw()
+
+        search_ctrl: SearchController = tab.search_controller
+        with patch.object(search_ctrl, "navigate_to_search_result") as nav_spy:
+            search_ctrl.on_search_finished(None, None, raw_payload, None, None, None)
+            QtWidgets.QApplication.processEvents()
+            assert nav_spy.call_count == 0
+
+        assert scrollbar.value() == target_scroll
+        # Linia 60 przesunęła się o 2 pozycje w dół (z 10 na 12)
+        assert tab.search_result_index == 12

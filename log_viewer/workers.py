@@ -5,8 +5,9 @@ from __future__ import annotations
 import array
 import bisect
 import threading
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from PySide6.QtCore import QObject, Signal, Slot
 
@@ -64,6 +65,41 @@ class IndexerWorker(QObject):
                 self.error.emit("cancelled")
                 return
             self.finished.emit(idx)
+        except BaseException as e:
+            self.error.emit(str(e))
+
+
+class IncrementalIndexWorker(QObject):
+    """Worker wykonujący przyrostową aktualizację LineIndexer w tle bez blokowania wątku GUI."""
+
+    finished = Signal(int, int)  # (new_lines, new_size)
+    error = Signal(str)
+
+    def __init__(self, indexer: LineIndexer, target_size: int) -> None:
+        super().__init__()
+        self._indexer = indexer
+        self._target_size = target_size
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Żąda przerwania skanowania przyrostu. Bezpieczne do wywołania z głównego wątku."""
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            new_lines = self._indexer.update_from(
+                self._target_size,
+                cancel_event=self._cancel_event,
+                use_dedicated_handle=True,
+            )
+            if self._cancel_event.is_set():
+                self.error.emit("cancelled")
+                return
+            self.finished.emit(new_lines, self._indexer.size)
         except BaseException as e:
             self.error.emit(str(e))
 
@@ -364,6 +400,23 @@ class ExportWorker(QObject):
     def cancel(self) -> None:
         self._cancel_event.set()
 
+    def _write_line_with_edits(
+        self,
+        out: IO[bytes],
+        line_no: int,
+        raw: bytes,
+        edits: Mapping[int, str | None],
+    ) -> int:
+        """Zapisuje pojedynczą linię do strumienia wyjściowego z uwzględnieniem bufora edycji."""
+        if line_no in edits:
+            new_text = edits[line_no]
+            if new_text is not None:
+                out.write(new_text.rstrip("\r\n").encode(self._encoding, errors="replace") + extract_line_ending(raw))
+                return 1
+            return 0
+        out.write(raw)
+        return 1
+
     @Slot()
     def run(self) -> None:
         try:
@@ -403,17 +456,7 @@ class ExportWorker(QObject):
                     else:
                         last_progress_lines = 0
                         for line_no, raw in enumerate(src):
-                            if line_no in edits:
-                                new_text = edits[line_no]
-                                if new_text is not None:
-                                    out.write(
-                                        new_text.rstrip("\r\n").encode(self._encoding, errors="replace")
-                                        + extract_line_ending(raw)
-                                    )
-                                    count += 1
-                            else:
-                                out.write(raw)
-                                count += 1
+                            count += self._write_line_with_edits(out, line_no, raw, edits)
 
                             if self._total_lines and (line_no - last_progress_lines) > 5000:
                                 if cancel_set():
@@ -456,17 +499,7 @@ class ExportWorker(QObject):
                                 break
                             current_line += 1
 
-                            if target_line in edits:
-                                new_text = edits[target_line]
-                                if new_text is not None:
-                                    out.write(
-                                        new_text.rstrip("\r\n").encode(self._encoding, errors="replace")
-                                        + extract_line_ending(raw)
-                                    )
-                                    count += 1
-                            else:
-                                out.write(raw)
-                                count += 1
+                            count += self._write_line_with_edits(out, target_line, raw, edits)
 
                             if self._total_lines and (target_line - last_progress_lines) > 5000:
                                 self.progress.emit(target_line / self._total_lines * 100.0)

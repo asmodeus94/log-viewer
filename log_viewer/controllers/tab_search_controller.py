@@ -101,21 +101,23 @@ class SearchController(QObject):
         # Anuluj poprzednie wyszukiwanie
         self.cancel_active_search()
 
-        self.tab.search_engine = FilterEngine(file_path, indexer)
+        engine = FilterEngine(file_path, indexer)
+        self.tab.search_engine = engine
 
         self._search_hits_count = 0
+        self._last_search_model_update = 0.0
         total = indexer.line_count
         self.tab.search_results_all = Bitset(total)
         self.tab.search_results = self.tab.search_results_all
         self.tab.search_result_index = -1
         if self.tab.search_model:
-            self.tab.search_model.clear()
+            self.tab.search_model.set_results(self.tab.search_results_all, indexer=self.tab.indexer)
         self.tab.search_results_label.setText(self.tab.t("lbl_search_results_searching"))
         self.tab.set_status(self.tab.fmt("st_searching_progress", pct=0.0, hits=0))
 
-        self.tab.search_thread = QThread()
-        self.tab.search_worker = FilterWorker(
-            self.tab.search_engine,
+        thread = QThread()
+        worker = FilterWorker(
+            engine,
             pattern,
             self.tab.last_search_regex,
             self.tab.last_search_case,
@@ -124,9 +126,11 @@ class SearchController(QObject):
             search_in_filter=self.tab.last_search_in_filter and self.tab.filter_active,
             filtered_lines=self.tab.filter_all_lines if self.tab.filter_active else None,
         )
+        self.tab.search_thread = thread
+        self.tab.search_worker = worker
         self.tab.start_filter_worker_thread(
-            self.tab.search_thread,
-            self.tab.search_worker,
+            thread,
+            worker,
             self.on_search_progress,
             self.on_search_finished,
         )
@@ -146,7 +150,7 @@ class SearchController(QObject):
         has_results = (
             partial_results is not None and isinstance(partial_results, (Sequence, Bitset)) and len(partial_results) > 0
         )
-        if has_results and self.tab.search_model:
+        if has_results and self.tab.search_model and not self.tab.last_search_negate:
             if self.tab.indexer is not None and self.tab.indexer.line_count > self.tab.search_results_all.size:
                 self.tab.search_results_all.expand_size(self.tab.indexer.line_count)
 
@@ -168,7 +172,7 @@ class SearchController(QObject):
             now = time.time()
             # Throttle model updates to max 2 times per second to prevent GUI freeze on huge results
             if now - self._last_search_model_update > 0.5:
-                self.tab.search_model.set_results(self.tab.search_results_all, indexer=self.tab.indexer)
+                self.tab.search_model.sync_results(emit_data_changed=True)
                 self._last_search_model_update = now
 
         current_hits = hits
@@ -193,6 +197,13 @@ class SearchController(QObject):
                     pass
             return
 
+        scrollbar = self.tab.search_results_view.verticalScrollBar()
+        scroll_val = scrollbar.value() if scrollbar is not None else 0
+        user_scrolled_or_selected = self.tab.search_result_index >= 0 or scroll_val > 0
+        selected_line_no: int | None = None
+        if self.tab.search_result_index >= 0 and self.tab.search_model is not None:
+            selected_line_no = self.tab.search_model.get_line_no(self.tab.search_result_index)
+
         if filter_all_data:
             filter_all_lines = Bitset.from_raw(filter_all_data[0], filter_all_data[1], filter_all_data[2])
         else:
@@ -207,13 +218,24 @@ class SearchController(QObject):
         self.tab.search_results = self.tab.search_results_all
 
         if self.tab.search_model:
-            # Używamy tylko numerów linii, model sam pobierze tekst za pomocą indexera
-            self.tab.search_model.set_results(self.tab.search_results, indexer=self.tab.indexer)
+            # Synchronizacja przyrostowa bez resetowania pozycji przewijania w QListView
+            self.tab.search_model.sync_results(
+                self.tab.search_results, indexer=self.tab.indexer, emit_data_changed=True
+            )
 
         self.tab.set_status(self.tab.t("st_search_done").format(n=total_hits))
 
         if total_hits == 0:
+            self.tab.search_result_index = -1
             self.tab.search_results_label.setText(self.tab.t("lbl_search_results_empty"))
+            return
+
+        if user_scrolled_or_selected:
+            if selected_line_no is not None and self.tab.search_model is not None:
+                self.tab.search_result_index = self.tab.search_model.find_row_by_line_no(selected_line_no)
+            if scrollbar is not None and scroll_val > 0:
+                scrollbar.setValue(min(scroll_val, scrollbar.maximum()))
+            self.update_search_results_label()
             return
 
         # Skocz do odpowiedniego wyniku — odroczone przez QTimer.singleShot

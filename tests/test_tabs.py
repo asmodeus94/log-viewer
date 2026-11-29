@@ -66,14 +66,12 @@ def test_window_title_updates_on_tab_change(temp_log_file, tmp_path):
 
     # Otwarcie pierwszego pliku
     t1 = _open_mocked_tab(window, path1)
-    # noinspection PyProtectedMember
     window._on_tab_title_changed(t1, base_name1)
     window.tabs.setCurrentWidget(t1)
     assert window.windowTitle() == f"{base_name1} - {app_title}"
 
     # Otwarcie drugiego pliku
     t2 = _open_mocked_tab(window, path2)
-    # noinspection PyProtectedMember
     window._on_tab_title_changed(t2, base_name2)
     window.tabs.setCurrentWidget(t2)
     assert window.windowTitle() == f"{base_name2} - {app_title}"
@@ -129,13 +127,11 @@ def test_qthread_survives_tab_closure(temp_log_file, tmp_path):
     assert thread is not None
 
     # Upewniamy się, że został dodany do rejestru
-    # noinspection PyProtectedMember
     running_tasks = log_tab_mod._running_tasks
     found = any(t == thread for t, _w in running_tasks)
     assert found is True
 
     index = window.tabs.indexOf(tab)
-    # noinspection PyProtectedMember
     window._on_tab_close_requested(index)
 
     # Wymuszamy Garbage Collection aby sprawdzić czy wątek zginie zanim zostanie usunięty
@@ -277,20 +273,17 @@ def test_cmd_set_encoding_with_no_tabs(tmp_path):
 
 
 def test_cmd_set_encoding_reindexes_all_tabs(tmp_path, qtbot):
-    """Zmiana globalnego kodowania aktualizuje config i reindeksuje wszystkie otwarte karty."""
+    """Zmiana globalnego kodowania dla kodowań jednobajtowych LF aktualizuje wszystkie karty bez reindeksacji."""
     window = _create_window(tmp_path, "enc_multi_tabs.json")
     try:
         file1 = tmp_path / "cp1250_1.log"
         file2 = tmp_path / "cp1250_2.log"
-        sample1 = "linia 1: zażółć gęślą jaźń\n".encode("cp1250")
-        sample2 = "linia 2: Zażółć Gęślą Jaźń\n".encode("cp1250")
-        file1.write_bytes(sample1)
-        file2.write_bytes(sample2)
+        file1.write_bytes("linia 1: zażółć gęślą jaźń\n".encode("cp1250"))
+        file2.write_bytes("linia 2: Zażółć Gęślą Jaźń\n".encode("cp1250"))
 
         tab1 = window.open_file_in_tab(str(file1))
         tab2 = window.open_file_in_tab(str(file2))
-        assert tab1 is not None
-        assert tab2 is not None
+        assert tab1 is not None and tab2 is not None
         t1: LogTab = tab1
         t2: LogTab = tab2
 
@@ -304,27 +297,100 @@ def test_cmd_set_encoding_reindexes_all_tabs(tmp_path, qtbot):
         ):
             window.cmd_set_encoding("cp1250")
 
-            assert spy1.call_count == 1
-            assert spy2.call_count == 1
+            assert spy1.call_count == 0
+            assert spy2.call_count == 0
             assert window.encoding == "cp1250"
             assert window.config.get("encoding") == "cp1250"
             assert t1.encoding == "cp1250"
             assert t2.encoding == "cp1250"
+            assert t1.indexer is old_idx1
+            assert t2.indexer is old_idx2
 
-            qtbot.waitUntil(
-                lambda: (
-                    t1.indexer is not None
-                    and t2.indexer is not None
-                    and t1.indexer is not old_idx1
-                    and t2.indexer is not old_idx2
-                ),
-                timeout=3000,
-            )
-
-        assert t1.indexer is not None
-        assert t2.indexer is not None
+        assert t1.indexer is not None and t2.indexer is not None
+        assert t1.indexer.encoding == "cp1250"
+        assert t2.indexer.encoding == "cp1250"
         assert "zażółć gęślą jaźń" in t1.indexer.read_lines(0, 1)[0][1]
         assert "Zażółć Gęślą Jaźń" in t2.indexer.read_lines(0, 1)[0][1]
+        assert "zażółć gęślą jaźń" in t1.text.toPlainText()
+        assert "Zażółć Gęślą Jaźń" in t2.text.toPlainText()
+    finally:
+        window.close()
+        window.deleteLater()
+        QtWidgets.QApplication.processEvents()
+
+
+def test_cmd_set_encoding_fallback_for_non_single_byte_lf(tmp_path, qtbot):
+    """Kodowanie spoza SINGLE_BYTE_LF_ENCODINGS wymusza pełną ścieżkę start_reindex."""
+    window = _create_window(tmp_path, "enc_fallback.json")
+    try:
+        log_file = tmp_path / "fallback.log"
+        log_file.write_bytes(b"alpha\nbeta\n")
+
+        raw_tab = window.open_file_in_tab(str(log_file))
+        assert raw_tab is not None
+        tab: LogTab = raw_tab
+        qtbot.waitUntil(lambda: tab.indexer is not None, timeout=3000)
+
+        file_ctrl: FileController = tab.file_controller
+        with (
+            patch.object(file_ctrl, "stop_background_threads") as stop_spy,
+            patch.object(tab, "start_reindex") as reindex_spy,
+        ):
+            window.cmd_set_encoding("utf-16")
+            assert stop_spy.call_count == 1
+            assert reindex_spy.call_count == 1
+    finally:
+        window.close()
+        window.deleteLater()
+        QtWidgets.QApplication.processEvents()
+
+
+def test_cmd_set_encoding_reapplies_filter_and_syncs_indexing_tab(tmp_path, qtbot):
+    """Zmiana kodowania przelicza aktywny filtr i synchronizuje kodowanie w on_index_done."""
+    from log_viewer.indexer import LineIndexer
+
+    window = _create_window(tmp_path, "enc_filter_sync.json")
+    try:
+        filtered_file = tmp_path / "filtered_cp1250.log"
+        filtered_file.write_bytes("linia 0: wspolna\nlinia 1: zażółć błąd\nlinia 2: koniec\n".encode("cp1250"))
+        raw_filt = window.open_file_in_tab(str(filtered_file))
+        assert raw_filt is not None
+        t_filt: LogTab = raw_filt
+        qtbot.waitUntil(lambda: t_filt.indexer is not None, timeout=3000)
+
+        with patch.object(QtWidgets.QMessageBox, "information"):
+            window.filter_entry.setText("wspolna|zażółć")
+            window.filter_regex_cb.setChecked(True)
+            window.cmd_apply_filter()
+            qtbot.waitUntil(
+                lambda: t_filt.filter_active and t_filt.filter_results is not None and len(t_filt.filter_results) == 1,
+                timeout=3000,
+            )
+            res1 = t_filt.filter_results
+            assert res1 is not None
+            assert list(res1) == [0]
+
+            # Przełączenie na cp1250 bez reindeksu powinno automatycznie przeliczyć filtr
+            with patch.object(t_filt, "start_reindex") as reindex_spy:
+                window.cmd_set_encoding("cp1250")
+                assert reindex_spy.call_count == 0
+
+            qtbot.waitUntil(
+                lambda: t_filt.filter_results is not None and len(t_filt.filter_results) == 2,
+                timeout=3000,
+            )
+            res2 = t_filt.filter_results
+            assert res2 is not None
+            assert list(res2) == [0, 1]
+
+        # Symulacja zakończenia indeksowania ze starym kodowaniem "utf-8" po zmianie globalnego kodowania na "cp1250"
+        t_late = _open_mocked_tab(window, str(filtered_file))
+        late_idx = LineIndexer(str(filtered_file), encoding="utf-8")
+        late_ctrl: FileController = t_late.file_controller
+        with patch.object(late_ctrl, "start_reindex") as late_reindex_spy:
+            late_ctrl.on_index_done(late_idx)
+            assert late_reindex_spy.call_count == 0
+        assert late_idx.encoding == "cp1250"
     finally:
         window.close()
         window.deleteLater()

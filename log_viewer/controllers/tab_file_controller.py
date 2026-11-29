@@ -11,9 +11,9 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
 from log_viewer.bitset import Bitset
-from log_viewer.helpers import fmt_size
+from log_viewer.helpers import ASYNC_UPDATE_THRESHOLD_BYTES, SINGLE_BYTE_LF_ENCODINGS, fmt_size
 from log_viewer.indexer import LineIndexer
-from log_viewer.workers import IndexerWorker
+from log_viewer.workers import IncrementalIndexWorker, IndexerWorker
 
 if TYPE_CHECKING:
     from log_viewer.log_tab import LogTab
@@ -29,6 +29,53 @@ class FileController(QObject):
         super().__init__(tab)
         self.tab: LogTab = tab
 
+    @staticmethod
+    def _stop_workers_and_threads(workers: Sequence[object], threads: Sequence[QThread | None]) -> None:
+        """Anuluje przekazane workery i bezpiecznie zatrzymuje ich wątki."""
+        for worker in workers:
+            if worker is not None:
+                try:
+                    cancel_fn = getattr(worker, "cancel", None)
+                    if callable(cancel_fn):
+                        cancel_fn()
+                except (AttributeError, RuntimeError):
+                    pass
+
+        for thread in threads:
+            if thread is not None:
+                try:
+                    if thread.isRunning():
+                        thread.quit()
+                        thread.wait(1500)
+                except (RuntimeError, AttributeError):
+                    pass
+
+    def stop_encoding_dependent_threads(self) -> None:
+        """Zatrzymuje wątki filtrowania i wyszukiwania przy zachowaniu otwartego LineIndexer."""
+        if (
+            getattr(self.tab, "filter_engine", None) is not None
+            and self.tab.filter_engine is not None
+            and self.tab.filter_engine.is_running()
+        ):
+            self.tab.filter_engine.cancel()
+        if (
+            getattr(self.tab, "search_engine", None) is not None
+            and self.tab.search_engine is not None
+            and self.tab.search_engine.is_running()
+        ):
+            self.tab.search_engine.cancel()
+
+        self._stop_workers_and_threads(
+            (self.tab.filter_worker, self.tab.search_worker, self.tab.inc_filter_worker),
+            (self.tab.filter_thread, self.tab.search_thread, self.tab.inc_filter_thread),
+        )
+        self.tab.filter_worker = None
+        self.tab.search_worker = None
+        self.tab.inc_filter_worker = None
+        self.tab.filter_thread = None
+        self.tab.search_thread = None
+        self.tab.inc_filter_thread = None
+
     def stop_background_threads(self) -> None:
         """Bezpiecznie zatrzymuje aktywne workery i wątki pracujące w tle dla karty."""
         workers = (
@@ -39,23 +86,8 @@ class FileController(QObject):
             self.tab.save_as_worker,
             self.tab.export_worker,
             self.tab.inc_filter_worker,
+            self.tab.inc_index_worker,
         )
-        for worker in workers:
-            if worker is not None:
-                try:
-                    if hasattr(worker, "cancel"):
-                        worker.cancel()
-                except (AttributeError, RuntimeError):
-                    pass
-
-        self.tab.indexer_worker = None
-        self.tab.filter_worker = None
-        self.tab.search_worker = None
-        self.tab.save_worker = None
-        self.tab.save_as_worker = None
-        self.tab.export_worker = None
-        self.tab.inc_filter_worker = None
-
         threads = (
             self.tab.indexer_thread,
             self.tab.filter_thread,
@@ -64,23 +96,18 @@ class FileController(QObject):
             self.tab.export_thread,
             self.tab.search_thread,
             self.tab.inc_filter_thread,
+            self.tab.inc_index_thread,
         )
-        for thread in threads:
-            if thread is not None:
-                try:
-                    if thread.isRunning():
-                        thread.quit()
-                        thread.wait(1500)
-                except (RuntimeError, AttributeError):
-                    pass
+        self._stop_workers_and_threads(workers, threads)
 
-        self.tab.indexer_thread = None
-        self.tab.filter_thread = None
-        self.tab.save_thread = None
-        self.tab.save_as_thread = None
-        self.tab.export_thread = None
-        self.tab.search_thread = None
-        self.tab.inc_filter_thread = None
+        self.tab.indexer_worker = self.tab.filter_worker = self.tab.search_worker = None
+        self.tab.save_worker = self.tab.save_as_worker = self.tab.export_worker = None
+        self.tab.inc_filter_worker = self.tab.inc_index_worker = None
+        self.tab.inc_index_expected_indexer = None
+
+        self.tab.indexer_thread = self.tab.filter_thread = self.tab.search_thread = None
+        self.tab.save_thread = self.tab.save_as_thread = self.tab.export_thread = None
+        self.tab.inc_filter_thread = self.tab.inc_index_thread = None
 
         indexer = self.tab.indexer
         if indexer is not None:
@@ -290,6 +317,14 @@ class FileController(QObject):
             self.tab.text.clear()
         except RuntimeError:
             pass
+        if idx.encoding != self.tab.encoding:
+            if idx.encoding in SINGLE_BYTE_LF_ENCODINGS and self.tab.encoding in SINGLE_BYTE_LF_ENCODINGS:
+                idx.set_encoding(self.tab.encoding)
+            else:
+                self._apply_new_indexer(idx)
+                self.start_reindex(0)
+                return
+
         file_path = self._apply_new_indexer(idx)
         self._reset_search_state()
         try:
@@ -391,6 +426,91 @@ class FileController(QObject):
         self.tab.pending_reload_filter = has_filter
         self.open_file(file_path, self.tab.assigned_title, preserve_state=True)
 
+    def _is_inc_index_running(self) -> bool:
+        """Bezpiecznie sprawdza, czy wątek przyrostowego indeksowania aktualnie pracuje."""
+        thread = self.tab.inc_index_thread
+        if thread is None:
+            return False
+        try:
+            return thread.isRunning()
+        except (RuntimeError, AttributeError):
+            return False
+
+    def _start_incremental_index(self, indexer: LineIndexer, target_size: int, mtime_str: str, ctime_str: str) -> None:
+        """Uruchamia przyrostowe indeksowanie dużego przyrostu w osobnym wątku roboczym."""
+        if self._is_inc_index_running():
+            return
+
+        self.tab.inc_index_mtime_str = mtime_str
+        self.tab.inc_index_ctime_str = ctime_str
+        self.tab.inc_index_expected_indexer = indexer
+
+        inc_thread = QThread()
+        inc_worker = IncrementalIndexWorker(indexer, target_size)
+        self.tab.inc_index_thread = inc_thread
+        self.tab.inc_index_worker = inc_worker
+
+        inc_worker.moveToThread(inc_thread)
+        inc_thread.started.connect(inc_worker.run)
+        self.tab.register_thread_worker(inc_thread, inc_worker)
+
+        inc_worker.finished.connect(self.on_inc_index_finished, Qt.ConnectionType.QueuedConnection)
+        inc_worker.error.connect(self.on_inc_index_error, Qt.ConnectionType.QueuedConnection)
+        inc_worker.finished.connect(inc_thread.quit, Qt.ConnectionType.QueuedConnection)
+        inc_worker.error.connect(inc_thread.quit, Qt.ConnectionType.QueuedConnection)
+        inc_worker.finished.connect(inc_worker.deleteLater, Qt.ConnectionType.QueuedConnection)
+        inc_worker.error.connect(inc_worker.deleteLater, Qt.ConnectionType.QueuedConnection)
+        inc_thread.finished.connect(inc_thread.deleteLater, Qt.ConnectionType.QueuedConnection)
+        inc_thread.start()
+
+    @Slot(int, int)
+    def on_inc_index_finished(self, new_lines: int, new_size: int) -> None:
+        """Slot kończący asynchroniczne skanowanie przyrostu pliku."""
+        expected = self.tab.inc_index_expected_indexer
+        self.tab.inc_index_thread = None
+        self.tab.inc_index_worker = None
+        self.tab.inc_index_expected_indexer = None
+
+        if self.tab.indexer is None or expected is None or self.tab.indexer is not expected:
+            return
+
+        self.tab.last_file_size = max(self.tab.last_file_size, new_size)
+        mtime_str = self.tab.inc_index_mtime_str
+        ctime_str = self.tab.inc_index_ctime_str
+        if new_lines > 0:
+            self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
+        elif self.tab.follow_active:
+            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+        else:
+            self.tab.refresh_status()
+
+    @Slot(str)
+    def on_inc_index_error(self, _err: str) -> None:
+        """Slot błędu/anulowania asynchronicznego skanowania przyrostu pliku."""
+        self.tab.inc_index_thread = None
+        self.tab.inc_index_worker = None
+        self.tab.inc_index_expected_indexer = None
+
+    def _handle_file_growth(self, indexer: LineIndexer, current_size: int, mtime_str: str, ctime_str: str) -> None:
+        """Obsługuje przyrost pliku synchronicznie (fast-path) lub asynchronicznie powyżej progu."""
+        if self._is_inc_index_running():
+            return
+
+        delta = current_size - self.tab.last_file_size
+        if delta > ASYNC_UPDATE_THRESHOLD_BYTES and not indexer.is_compressed:
+            self._start_incremental_index(indexer, current_size, mtime_str, ctime_str)
+            return
+
+        try:
+            new_lines = indexer.update_from(current_size)
+            self.tab.last_file_size = max(self.tab.last_file_size, indexer.size, current_size)
+            if new_lines > 0:
+                self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
+            else:
+                self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+        except (OSError, RuntimeError, ValueError):
+            pass
+
     def _check_for_updates_once(self) -> None:
         file_path = self.tab.file_path
         indexer = self.tab.indexer
@@ -410,15 +530,7 @@ class FileController(QObject):
             return
 
         if current_size > self.tab.last_file_size:
-            try:
-                new_lines = indexer.update_from(current_size)
-                self.tab.last_file_size = current_size
-                if new_lines > 0:
-                    self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
-                else:
-                    self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
-            except (OSError, RuntimeError, ValueError):
-                pass
+            self._handle_file_growth(indexer, current_size, mtime_str, ctime_str)
         elif current_size < self.tab.last_file_size:
             self.start_follow_reindex(current_size, current_inode)
         else:
@@ -477,13 +589,7 @@ class FileController(QObject):
 
         if current_size > self.tab.last_file_size:
             next_poll = 200
-            try:
-                new_lines = indexer.update_from(current_size)
-                self.tab.last_file_size = current_size
-                if new_lines > 0:
-                    self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
-            except (OSError, RuntimeError, ValueError):
-                pass
+            self._handle_file_growth(indexer, current_size, mtime_str, ctime_str)
         elif current_size < self.tab.last_file_size:
             next_poll = 200
             self.tab.follow_reindexing = True

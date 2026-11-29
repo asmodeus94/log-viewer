@@ -22,6 +22,7 @@ Użycie:
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes
 import json
 import os
@@ -34,8 +35,10 @@ from typing import Any
 
 from ast_check import (
     check_attributes_outside_init,
+    check_broad_exceptions,
     check_duplicated_code,
     check_ide_type_pitfalls,
+    check_regexp_pitfalls,
     check_shadowing_names,
     check_try_except_imports,
     run_ast_checks,
@@ -211,7 +214,7 @@ def _resolve_sarif_file_path(uri: str, repo_root: Path) -> Path | None:
         cand = repo_root / Path(clean).name
         if cand.is_file():
             return cand
-    except Exception:
+    except (OSError, ValueError):
         pass
 
     filename = Path(clean).name
@@ -231,17 +234,98 @@ def _line_contains_snippet(line: str, needle: str) -> bool:
     return bool(re.search(f"{prefix}{re.escape(needle)}{suffix}", line))
 
 
+def _extract_issue_line(issue: str) -> int | None:
+    """Wyciąga numer linii z komunikatu błędu wygenerowanego przez ast_check."""
+    m = re.search(r":(\d+)[:\s]", issue)
+    return int(m.group(1)) if m else None
+
+
+def _is_type_snippet_mitigated_in_window(lines: list[str], center_idx: int, needle: str, msg: str = "") -> bool:
+    """Sprawdza, czy problem typowania dla danego fragmentu został już zabezpieczony w jego sąsiedztwie.
+
+    Rozpoznaje trzy rzeczywiste poprawki usuwające ostrzeżenia PyTypeChecker / PyUnresolvedReferences:
+    1. Owiniecie wyrazenia w jawną konwersję typu (np. `int(e[0])`), O ILE błąd SARIF nie dotyczy właśnie
+       tego wywołania konwersji (np. `"No overload of 'int'"`).
+    2. Dodanie zawężenia `isinstance(<odbiorca>, ...)` dla prostego identyfikatora będącego odbiorcą
+       wyrażenia (np. `w` z `w.setEnabled`, `fetched` z `fetched`), ale nie dla subskryptów (`a.b[0]`).
+    3. Przypisanie wyrażenia do zmiennej lokalnej (`var = <needle>`) z późniejszym `isinstance(var, ...)`.
+    """
+    win_start = max(0, center_idx - 5)
+    win_end = min(len(lines), center_idx + 6)
+    window_lines = lines[win_start:win_end]
+
+    # 1. Sprawdzenie jawnego rzutowania typu (np. int(e[0])), jeśli komunikat nie wskazuje na błąd tej samej konwersji
+    failed_casts = set(re.findall(r"No overload of '([A-Za-z_][A-Za-z0-9_]*)'", msg))
+    allowed_casts = [c for c in ("int", "float", "str", "bool") if c not in failed_casts]
+    if allowed_casts:
+        escaped_needle = re.escape(needle)
+        cast_patterns = [re.compile(rf"\b{cast_name}\(\s*{escaped_needle}\s*\)") for cast_name in allowed_casts]
+        matched_lines = [line for line in window_lines if _line_contains_snippet(line, needle)]
+        if matched_lines:
+            all_cast = True
+            for line in matched_lines:
+                cleaned = line
+                for pat in cast_patterns:
+                    cleaned = pat.sub("", cleaned)
+                if _line_contains_snippet(cleaned, needle):
+                    all_cast = False
+                    break
+            if all_cast:
+                return True
+
+    # 2. Sprawdzenie zawężenia isinstance(<odbiorca>, ...) dla prostych identyfikatorów
+    receiver = needle.rsplit(".", 1)[0].strip() if "." in needle else needle.strip()
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", receiver) and receiver not in ("self", "cls"):
+        isinstance_pattern = re.compile(rf"\bisinstance\(\s*{re.escape(receiver)}\s*,")
+        if any(isinstance_pattern.search(line) for line in window_lines):
+            return True
+
+    # 3. Przypisanie `var = <needle>` + zawężenie `isinstance(var, ...)` w oknie
+    end_boundary = r"\b" if (needle[-1].isalnum() or needle[-1] == "_") else ""
+    assign_pattern = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(needle)}{end_boundary}(?![.\[(])")
+    for line in window_lines:
+        m = assign_pattern.search(line)
+        if m:
+            assigned_var = m.group(1)
+            isinst_assigned = re.compile(rf"\bisinstance\(\s*{re.escape(assigned_var)}\s*,")
+            if any(isinst_assigned.search(wline) for wline in window_lines):
+                return True
+
+    return False
+
+
+def _is_self_attr_passed_as_call_arg(content: str, needle: str, start_line: int | None) -> bool:
+    """Sprawdza w AST, czy wyrażenie `self.<...>` jest przekazywane jako argument wywołania w okolicach `start_line`."""
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return True
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        all_args = list(node.args) + [kw.value for kw in node.keywords]
+        for arg in all_args:
+            if isinstance(arg, ast.Attribute) and ast.unparse(arg) == needle:
+                arg_line = getattr(arg, "lineno", node.lineno)
+                if start_line is None or abs(arg_line - start_line) <= 15:
+                    return True
+    return False
+
+
 def _is_sarif_issue_active(
     file_path: Path,
     repo_root: Path,
     rule_id: str,
     start_line: int | None,
     snippet: str | None,
+    msg: str = "",
 ) -> bool:
     """Sprawdza, czy problem z raportu SARIF nadal występuje w kodzie źródłowym.
 
     Wykorzystuje analizatory AST dla reguł strukturalnych (DuplicatedCode, PyAttributeOutsideInit,
-    PyShadowingNames, PyUnusedImports) oraz weryfikację kontekstu linii dla pozostałych reguł.
+    PyBroadException, RegExp*, PyShadowingNames, PyUnusedImports, PyTypeChecker, PyUnresolvedReferences)
+    oraz weryfikację kontekstu linii.
     """
     try:
         content = file_path.read_text(encoding="utf-8")
@@ -252,6 +336,25 @@ def _is_sarif_issue_active(
     # 1. Dla reguł wspieranych bezpośrednio przez analizator AST — weryfikuj stan AST pliku
     if rule_id == "DuplicatedCode":
         return bool(check_duplicated_code([file_path], repo_root))
+    if rule_id in ("RegExpSingleCharAlternation", "RegExpUnnecessaryNonCapturingGroup"):
+        re_issues = [iss for iss in check_regexp_pitfalls([file_path], repo_root) if f"[{rule_id}]" in iss]
+        if not re_issues:
+            return False
+        if start_line is None:
+            return True
+        return any(
+            (iss_line := _extract_issue_line(iss)) is not None and abs(iss_line - start_line) <= 5 for iss in re_issues
+        )
+    if rule_id == "PyBroadException":
+        broad_issues = check_broad_exceptions([file_path], repo_root)
+        if not broad_issues:
+            return False
+        if start_line is None:
+            return True
+        return any(
+            (iss_line := _extract_issue_line(iss)) is not None and abs(iss_line - start_line) <= 5
+            for iss in broad_issues
+        )
     if rule_id == "PyAttributeOutsideInit":
         attr_issues = check_attributes_outside_init([file_path], repo_root)
         if not snippet:
@@ -270,30 +373,58 @@ def _is_sarif_issue_active(
             return bool(import_issues)
         sym_name = snippet.strip()
         return any(f"'{sym_name}'" in iss for iss in import_issues)
-    if rule_id == "PyTypeChecker":
+
+    if rule_id == "PyTypeChecker" and snippet and snippet.strip().startswith("self.") and "| None' instead" in msg:
+        needle = snippet.strip()
         pitfall_issues = check_ide_type_pitfalls([file_path], repo_root)
-        if pitfall_issues:
+        if any(f"'{needle}'" in iss for iss in pitfall_issues):
+            return True
+        return _is_self_attr_passed_as_call_arg(content, needle, start_line)
+
+    is_type_rule = rule_id in ("PyTypeChecker", "PyUnresolvedReferences")
+    if is_type_rule:
+        pitfall_issues = check_ide_type_pitfalls([file_path], repo_root)
+        matching_rule_issues = [iss for iss in pitfall_issues if f"[{rule_id}]" in iss]
+        if matching_rule_issues:
             if not snippet or not snippet.strip():
                 return True
             sym_name = snippet.strip()
-            if any(sym_name in iss for iss in pitfall_issues):
-                return True
-        return "os.path.abspath" in content or 'Signal("qint64"' in content
+            sym_base = sym_name.split("[")[0].strip() if "[" in sym_name else sym_name
+            for iss in matching_rule_issues:
+                iss_line = _extract_issue_line(iss)
+                if start_line is not None and iss_line is not None and abs(iss_line - start_line) <= 5:
+                    return True
+                if sym_name in iss or (sym_base != sym_name and f"'{sym_base}[" in iss):
+                    return True
 
     if not snippet or not snippet.strip():
         return True
 
     needle = snippet.strip()
+    if "\n" in needle:
+        return needle in content
 
     # Sprawdź w oknie ±5 linii wokół raportowanej linii
     if start_line is not None and 1 <= start_line <= len(lines):
         start_idx = max(0, start_line - 6)
         end_idx = min(len(lines), start_line + 5)
+        matched_in_window = False
         for i in range(start_idx, end_idx):
             if _line_contains_snippet(lines[i], needle):
-                return True
+                matched_in_window = True
+                if not (is_type_rule and _is_type_snippet_mitigated_in_window(lines, i, needle, msg)):
+                    return True
+        if matched_in_window:
+            return False
 
-    return any(_line_contains_snippet(line, needle) for line in lines)
+    # Jeśli kod przesunął się poza początkowe okno, sprawdź resztę pliku z analizą zabezpieczeń typu
+    for i, line in enumerate(lines):
+        if _line_contains_snippet(line, needle):
+            if is_type_rule and _is_type_snippet_mitigated_in_window(lines, i, needle, msg):
+                continue
+            return True
+
+    return False
 
 
 def step_sarif(repo_root: Path, target_path: str | None = None) -> bool:
@@ -370,7 +501,7 @@ def step_sarif(repo_root: Path, target_path: str | None = None) -> bool:
                     # Sprawdź czy problem jest wciąż aktywny w kodzie
                     is_active = True
                     if file_path is not None and file_path.is_file():
-                        is_active = _is_sarif_issue_active(file_path, repo_root, rule_id, start_line, snippet_text)
+                        is_active = _is_sarif_issue_active(file_path, repo_root, rule_id, start_line, snippet_text, msg)
 
                     if not is_active:
                         resolved_count += 1

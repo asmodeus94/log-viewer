@@ -4,7 +4,7 @@ import gzip
 import io
 import os
 import re
-from typing import Any, cast
+from typing import IO, Any
 
 # noinspection PyPackageRequirements
 import pytest
@@ -16,6 +16,7 @@ from log_viewer.helpers import (
     fmt_size,
     is_compressed,
     open_maybe_compressed,
+    open_maybe_compressed_with_raw,
     parse_dnd_files,
     truncate_for_display,
 )
@@ -165,7 +166,7 @@ class TestParseDndFiles:
     def test_empty_input(self):
         assert parse_dnd_files("") == []
         assert parse_dnd_files("   ") == []
-        none_input = cast(Any, None)
+        none_input: Any = None
         assert parse_dnd_files(none_input) == []
 
     def test_file_uri_localhost(self):
@@ -260,6 +261,57 @@ class TestOpenMaybeCompressed:
         # 4. Buffering == 0
         with open_maybe_compressed(gz_path, "rb", buffering=0) as f:
             assert not isinstance(f, io.BufferedReader)
+
+
+class TestOpenMaybeCompressedWithRaw:
+    @pytest.mark.parametrize("ext", [".log.gz", ".log.bz2", ".log.xz"])
+    def test_compressed_closes_both_handles_and_allows_unlink(self, tmp_path, ext: str):
+        path = tmp_path / f"sample{ext}"
+        with open_maybe_compressed(str(path), "wb") as f:
+            f.write(b"line 0\nline 1\nline 2\n")
+
+        with open_maybe_compressed_with_raw(str(path)) as (stream, raw_fh):
+            assert raw_fh is not None
+            assert not raw_fh.closed
+            data = stream.read()
+            assert data == b"line 0\nline 1\nline 2\n"
+            assert raw_fh.tell() == os.path.getsize(path)
+
+        assert stream.closed
+        assert raw_fh.closed
+        os.unlink(os.path.normpath(str(path)))
+        assert not path.exists()
+
+    def test_compressed_closes_handles_on_exception(self, tmp_path):
+        path = tmp_path / "err.log.gz"
+        with open_maybe_compressed(str(path), "wb") as f:
+            f.write(b"alpha\nbeta\n")
+
+        captured_stream: IO[bytes] | None = None
+        captured_raw: IO[bytes] | None = None
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            open_maybe_compressed_with_raw(str(path)) as (stream, raw_fh),
+        ):
+            captured_stream = stream
+            captured_raw = raw_fh
+            raise RuntimeError("boom")
+
+        assert captured_stream is not None and captured_stream.closed
+        assert captured_raw is not None and captured_raw.closed
+        os.unlink(os.path.normpath(str(path)))
+
+    def test_plain_file_returns_none_raw_fh(self, tmp_path):
+        path = tmp_path / "plain.log"
+        path.write_bytes(b"plain 0\nplain 1\n")
+
+        with open_maybe_compressed_with_raw(str(path)) as (stream, raw_fh):
+            assert raw_fh is None
+            assert not stream.closed
+            assert stream.read() == b"plain 0\nplain 1\n"
+
+        assert stream.closed
+        os.unlink(os.path.normpath(str(path)))
 
 
 class TestThemeDetection:

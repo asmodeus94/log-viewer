@@ -379,7 +379,8 @@ class TestChunkedWorker:
         result = _worker_chunk((0, 100, "/nonexistent/file.log", 1024 * 1024, 0))
         assert result == (0, [], 0)
         captured = capsys.readouterr()
-        assert "Warning" in captured.err or "failed" in captured.err.lower()
+        err_text = str(captured.err)
+        assert "Warning" in err_text or "failed" in err_text.lower()
 
 
 class TestFreezeSupport:
@@ -745,21 +746,29 @@ class TestIndexerWorkerChunk:
         assert last_off == 21
 
 
+def _get_file_cache(idx: LineIndexer) -> object | None:
+    return idx._file_cache
+
+
+def _get_cursor_pos(idx: LineIndexer) -> tuple[int, int] | None:
+    return idx._cursor_pos
+
+
 class TestLineIndexerContextManager:
     def test_context_manager_opens_and_closes(self, temp_log_file):
         path = temp_log_file(num_lines=100)
         with LineIndexer(path) as idx:
             assert idx.line_count == 100
-            assert idx._file_cache is None
+            assert _get_file_cache(idx) is None
             idx.read_lines(0, 10)
-            assert idx._file_cache is not None
+            assert _get_file_cache(idx) is not None
 
-        assert idx._file_cache is None
-        assert idx._cursor_pos is None
+        assert _get_file_cache(idx) is None
+        assert _get_cursor_pos(idx) is None
 
     def test_context_manager_exception_closes(self, temp_log_file):
         path = temp_log_file(num_lines=100)
-        idx_ref = None
+        idx_ref: LineIndexer | None = None
         try:
             with LineIndexer(path) as idx:
                 idx_ref = idx
@@ -769,7 +778,7 @@ class TestLineIndexerContextManager:
             pass
 
         assert idx_ref is not None
-        assert idx_ref._file_cache is None
+        assert _get_file_cache(idx_ref) is None
 
 
 class TestLineIndexerCursorTracking:
@@ -778,12 +787,12 @@ class TestLineIndexerCursorTracking:
         idx = LineIndexer(path, index_interval_bytes=512)
 
         # 1. Kursor początkowo None
-        assert idx._cursor_pos is None
+        assert _get_cursor_pos(idx) is None
 
         # 2. Odczyt linii 10..15 ustawia kursor na linii 15
         lines = idx.read_lines(10, 5)
         assert len(lines) == 5
-        chunk = idx._cursor_pos
+        chunk = _get_cursor_pos(idx)
         assert chunk is not None
         assert chunk[0] == 15
 
@@ -791,7 +800,7 @@ class TestLineIndexerCursorTracking:
         lines2 = idx.read_lines(15, 5)
         assert len(lines2) == 5
         assert lines2[0][0] == 15
-        chunk = idx._cursor_pos
+        chunk = _get_cursor_pos(idx)
         assert chunk is not None
         assert chunk[0] == 20
 
@@ -799,7 +808,7 @@ class TestLineIndexerCursorTracking:
         lines_back = idx.read_lines(5, 3)
         assert len(lines_back) == 3
         assert lines_back[0][0] == 5
-        chunk = idx._cursor_pos
+        chunk = _get_cursor_pos(idx)
         assert chunk is not None
         assert chunk[0] == 8
 
@@ -807,20 +816,20 @@ class TestLineIndexerCursorTracking:
         lines_far = idx.read_lines(1500, 2)
         assert len(lines_far) == 2
         assert lines_far[0][0] == 1500
-        chunk = idx._cursor_pos
+        chunk = _get_cursor_pos(idx)
         assert chunk is not None
         assert chunk[0] == 1502
 
         # 5. offset_of_line aktualizuje kursor
         off = idx.offset_of_line(50)
         assert off is not None
-        chunk = idx._cursor_pos
+        chunk = _get_cursor_pos(idx)
         assert chunk is not None
         assert chunk[0] == 50
 
         # 6. Zamknięcie resetuje kursor
         idx.close()
-        assert idx._cursor_pos is None
+        assert _get_cursor_pos(idx) is None
 
 
 class TestParallelIndexGapless:
@@ -969,3 +978,121 @@ class TestLineIndexerReadRawLines:
         assert idx.read_raw_lines(5, -1) == []
 
         idx.close()
+
+
+class TestLineIndexerDedicatedIncrementalUpdate:
+    """Testy przyrostowej aktualizacji na osobnym uchwycie (bez blokowania _file_lock)."""
+
+    def test_dedicated_handle_indexes_increment_and_preserves_cache(self, tmp_path: Path):
+        p = tmp_path / "dedicated_inc.log"
+        p.write_bytes(b"".join(f"line {i:04d} initial payload\n".encode() for i in range(50)))
+        idx = LineIndexer(p, index_interval_bytes=128)
+        idx.read_lines(0, 5)
+        cached_f = idx._file_cache
+        assert cached_f is not None
+
+        with open(p, "ab") as f:
+            for i in range(50, 150):
+                f.write(f"line {i:04d} appended payload\n".encode())
+        new_size = p.stat().st_size
+
+        new_lines = idx.update_from(new_size, use_dedicated_handle=True)
+        assert new_lines == 100
+        assert idx.line_count == 150
+        assert idx.size == new_size
+        assert idx._file_cache is cached_f
+        assert not cached_f.closed
+        assert idx.read_lines(149, 1) == [(149, "line 0149 appended payload")]
+        idx.close()
+
+    def test_dedicated_handle_cancel_event_aborts_cleanly(self, tmp_path: Path):
+        p = tmp_path / "dedicated_cancel.log"
+        p.write_bytes(b"line 0\nline 1\n")
+        idx = LineIndexer(p)
+        old_size = idx.size
+        old_count = idx.line_count
+
+        with open(p, "ab") as f:
+            f.write(b"".join(f"extra line {i}\n".encode() for i in range(200)))
+        new_size = p.stat().st_size
+
+        cancel_evt = threading.Event()
+        cancel_evt.set()
+        added = idx.update_from(new_size, cancel_event=cancel_evt, use_dedicated_handle=True)
+        assert added == 0
+        assert idx.size == old_size
+        assert idx.line_count == old_count
+        idx.close()
+
+    def test_dedicated_handle_does_not_block_read_lines(self, tmp_path: Path):
+        p = tmp_path / "nonblocking_inc.log"
+        p.write_bytes(b"first 0\nfirst 1\n")
+        idx = LineIndexer(p)
+        idx.read_lines(0, 1)
+
+        with open(p, "ab") as f:
+            f.write(b"added 2\nadded 3\n")
+        new_size = p.stat().st_size
+
+        started_scan = threading.Event()
+        allow_finish = threading.Event()
+        orig_scan = idx._scan_incremental_handle
+        results: list[int] = []
+
+        def slow_scan(*args: Any, **kwargs: Any) -> tuple[int, int, int, bytes, bool]:
+            started_scan.set()
+            assert allow_finish.wait(timeout=3.0)
+            return orig_scan(*args, **kwargs)
+
+        with patch.object(idx, "_scan_incremental_handle", side_effect=slow_scan):
+            worker = threading.Thread(
+                target=lambda: results.append(idx.update_from(new_size, use_dedicated_handle=True))
+            )
+            worker.start()
+            assert started_scan.wait(timeout=2.0)
+
+            # Wątek GUI może równolegle czytać z cache bez czekania na zakończenie I/O skanowania
+            t0 = time.perf_counter()
+            lines = idx.read_lines(0, 2)
+            elapsed = time.perf_counter() - t0
+            assert lines == [(0, "first 0"), (1, "first 1")]
+            assert elapsed < 0.5
+
+            allow_finish.set()
+            worker.join(timeout=3.0)
+
+        assert results == [2]
+        assert idx.line_count == 4
+        idx.close()
+
+
+class TestCompressedProgress:
+    """Testy monotonicznego postępu indeksowania dla archiwów skompresowanych."""
+
+    def test_gzip_progress_tracks_compressed_bytes_monotonically(self, tmp_path: Path):
+        gz_path = tmp_path / "highly_compressible.log.gz"
+        # ~6 MB danych (kompresja ok. 4:1 -> > 1.2 MB na dysku), aby przekroczyć 1 MB bufor BufferedReader
+        # i uzyskać wielokrotne odczyty raw_fh z monotonicznym raportowaniem postępu.
+        payload = b"".join(
+            f"2026-11-29 12:00:{i % 60:02d} [INFO] worker={(i * 2654435761) & 0xFFFFFFFF:08x} payload=0123456789abcdef\n".encode()
+            for i in range(65000)
+        )
+        with gzip.open(gz_path, "wb", compresslevel=1) as gz:
+            gz.write(payload)
+
+        progress_values: list[float] = []
+        idx = LineIndexer(gz_path, progress_cb=progress_values.append, parallel_threshold_bytes=1024 * 1024 * 1024)
+        try:
+            assert idx.is_compressed is True
+            assert idx.line_count == 65000
+            assert idx.size == len(payload)
+            assert len(progress_values) >= 4
+            assert progress_values[-1] == 100.0
+
+            loop_values = progress_values[:-1]
+            assert all(0.0 <= v <= 99.9 for v in loop_values)
+            assert any(v < 99.9 for v in loop_values)
+            # Postęp powinien być monotonicznie niemalejący
+            assert all(b >= a for a, b in zip(progress_values, progress_values[1:], strict=False))
+        finally:
+            idx.close()

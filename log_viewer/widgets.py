@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from PySide6 import QtCore, QtGui
@@ -485,7 +485,7 @@ class SearchResultsModel(QAbstractListModel):
         self._all_results: list[int | tuple[int, str]] | Bitset = []
         self._visible_count = 0
         self._batch_size = 1000
-        self._indexer: Any = None
+        self._indexer: object | None = None
         self._line_cache: OrderedDict[int, str] = OrderedDict()
         self._max_cache_size: int = 1024
 
@@ -493,6 +493,14 @@ class SearchResultsModel(QAbstractListModel):
         self._color_warn = QColor(THEME_DARK["warn"])
         self._color_info = QColor(THEME_DARK["info"])
         self._color_debug = QColor(THEME_DARK["debug"])
+
+    def _assign_results(self, results: Sequence[int | tuple[int, str]] | Bitset | None) -> None:
+        if results is None:
+            self._all_results = []
+        elif isinstance(results, (Bitset, list)):
+            self._all_results = results
+        else:
+            self._all_results = list(results)
 
     def set_results(
         self,
@@ -502,15 +510,43 @@ class SearchResultsModel(QAbstractListModel):
         """Zastępuje wszystkie wyniki. Wywołuje beginResetModel/endResetModel."""
         self.beginResetModel()
         self._line_cache.clear()
-        if results is None:
-            self._all_results = []
-        elif isinstance(results, (Bitset, list)):
-            self._all_results = results
-        else:
-            self._all_results = list(results)
+        self._assign_results(results)
         self._indexer = indexer
         self._visible_count = min(len(self._all_results), self._batch_size)
         self.endResetModel()
+
+    def sync_results(
+        self,
+        results: Sequence[int | tuple[int, str]] | Bitset | None = None,
+        indexer: object | None = None,
+        *,
+        emit_data_changed: bool = True,
+    ) -> None:
+        """Synchronizuje model przyrostowo bez resetowania widoku i utraty pozycji przewijania."""
+        if results is not None:
+            self._assign_results(results)
+        if indexer is not None:
+            self._indexer = indexer
+
+        total = len(self._all_results)
+        old_visible = self._visible_count
+        if old_visible < self._batch_size:
+            new_visible = min(total, self._batch_size)
+        else:
+            new_visible = min(total, old_visible)
+
+        if new_visible > old_visible:
+            self.beginInsertRows(QModelIndex(), old_visible, new_visible - 1)
+            self._visible_count = new_visible
+            self.endInsertRows()
+        elif new_visible < old_visible:
+            self.beginRemoveRows(QModelIndex(), new_visible, old_visible - 1)
+            self._visible_count = new_visible
+            self.endRemoveRows()
+
+        common_visible = min(old_visible, new_visible)
+        if emit_data_changed and common_visible > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(common_visible - 1, 0))
 
     def append_results(self, results: list[tuple[int, str]]) -> None:
         """Dodaje wyniki na końcu. Wywołuje beginInsertRows/endInsertRows."""
@@ -595,20 +631,63 @@ class SearchResultsModel(QAbstractListModel):
                 text = self._line_cache[line_no]
                 self._line_cache.move_to_end(line_no)
             else:
-                if hasattr(self, "_indexer") and self._indexer:
-                    lines = self._indexer.read_lines(line_no, 1)
-                    text = lines[0][1] if lines else ""
-                else:
-                    text = ""
-                self._line_cache[line_no] = text
-                if len(self._line_cache) > self._max_cache_size:
-                    self._line_cache.popitem(last=False)
+                self._prefetch_window(index.row(), line_no)
+                text = self._line_cache.get(line_no, "")
 
         display = text[:200]
         if len(text) > 200:
             display += "..."
         formatted_line = f"{line_no + 1:>8,}"
         return f"  {formatted_line}:  {display}"
+
+    def _put_in_cache(self, line_no: int, text: str) -> None:
+        """Zapisuje linię w buforze LRU z poszanowaniem limitu _max_cache_size."""
+        self._line_cache[line_no] = text
+        self._line_cache.move_to_end(line_no)
+        if len(self._line_cache) > self._max_cache_size:
+            self._line_cache.popitem(last=False)
+
+    def _prefetch_window(self, row: int, target_line_no: int) -> None:
+        """Pobiera brakującą linię wraz z sąsiednim oknem, ograniczając dekompresję archiwów."""
+        indexer = getattr(self, "_indexer", None)
+        if indexer is None:
+            self._put_in_cache(target_line_no, "")
+            return
+
+        read_specific = getattr(indexer, "read_specific_lines", None)
+        if not callable(read_specific) or self._max_cache_size <= 4:
+            read_lines_fn = getattr(indexer, "read_lines", None)
+            lines = read_lines_fn(target_line_no, 1) if callable(read_lines_fn) else []
+            text = str(lines[0][1]) if isinstance(lines, list) and lines else ""
+            self._put_in_cache(target_line_no, text)
+            return
+
+        is_comp = bool(getattr(indexer, "is_compressed", False))
+        max_batch = max(1, min(96 if is_comp else 32, self._max_cache_size // 2))
+        if is_comp:
+            back = min(32, max_batch // 3)
+            start_row = max(0, row - back)
+        else:
+            start_row = row
+        end_row = min(self._visible_count, start_row + max_batch)
+
+        missing: list[int] = []
+        for r in range(start_row, end_row):
+            ln = self.get_line_no(r)
+            if ln is not None and ln not in self._line_cache:
+                missing.append(ln)
+        if target_line_no not in self._line_cache and target_line_no not in missing:
+            missing.append(target_line_no)
+
+        fetched = read_specific(missing)
+        fetched_map: dict[int, str] = {}
+        if isinstance(fetched, Iterable):
+            for ln, txt in fetched:
+                fetched_map[int(ln)] = str(txt)
+        for ln in missing:
+            self._put_in_cache(ln, fetched_map.get(ln, ""))
+        if target_line_no in self._line_cache:
+            self._line_cache.move_to_end(target_line_no)
 
     def clear(self) -> None:
         self.beginResetModel()
@@ -621,6 +700,12 @@ class SearchResultsModel(QAbstractListModel):
     def clear_cache(self) -> None:
         """Czyści pamięć podręczną pobranych linii tekstu."""
         self._line_cache.clear()
+
+    def invalidate_cache_and_notify(self) -> None:
+        """Czyści cache linii i emituje dataChanged dla widocznych wierszy."""
+        self._line_cache.clear()
+        if self._visible_count > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(self._visible_count - 1, 0))
 
     def get_line_no(self, row: int) -> int | None:
         """Zwraca numer linii pliku dla danego wiersza wyników."""

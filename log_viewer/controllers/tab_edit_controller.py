@@ -250,16 +250,19 @@ class EditController(QObject):
             self.tab.search_model.clear_cache()
         self.tab.start_reindex(saved_line)
 
-    @Slot(str)
-    def on_save_error(self, err: str) -> None:
-        self._close_progress_dialog(self.tab.save_progress)
-        self.tab.save_progress = None
+    def _report_save_error(self, err: str) -> None:
         if err == "cancelled":
             self.tab.set_status(self.tab.t("st_cancelled"))
         else:
             QMessageBox.critical(
                 self.tab.main_window, self.tab.t("app_title"), self.tab.t("msg_save_error").format(err=err)
             )
+
+    @Slot(str)
+    def on_save_error(self, err: str) -> None:
+        self._close_progress_dialog(self.tab.save_progress)
+        self.tab.save_progress = None
+        self._report_save_error(err)
 
     @Slot(str)
     def on_save_file_changed(self, err: str) -> None:
@@ -329,12 +332,7 @@ class EditController(QObject):
     def on_save_as_error(self, err: str) -> None:
         self._close_progress_dialog(self.tab.save_as_progress)
         self.tab.save_as_progress = None
-        if err == "cancelled":
-            self.tab.set_status(self.tab.t("st_cancelled"))
-        else:
-            QMessageBox.critical(
-                self.tab.main_window, self.tab.t("app_title"), self.tab.t("msg_save_error").format(err=err)
-            )
+        self._report_save_error(err)
 
     def cmd_save_as(self) -> None:
         """Zapisuje zawartość pliku z uwzględnieniem edycji do nowo wybranego pliku."""

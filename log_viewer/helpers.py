@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import bz2
+import contextlib
 import gzip
 import io
 import lzma
 import sys
 import typing
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -15,6 +17,7 @@ from urllib.parse import unquote
 INDEX_INTERVAL_BYTES = 16 * 1024
 INDEX_CHUNK_BYTES = 1 * 1024 * 1024
 PARALLEL_INDEX_THRESHOLD_BYTES = 300 * 1024 * 1024
+ASYNC_UPDATE_THRESHOLD_BYTES = 4 * 1024 * 1024
 WINDOW_SIZE_LINES = 5000
 MAX_DISPLAY_LINES = 20000
 MAX_DISPLAY_LINE_LENGTH = 10000
@@ -46,6 +49,7 @@ SUPPORTED_ENCODINGS = [
     ("iso-8859-2", "ISO-8859-2 (Central European)"),
     ("ascii", "ASCII"),
 ]
+SINGLE_BYTE_LF_ENCODINGS: frozenset[str] = frozenset(code for code, _label in SUPPORTED_ENCODINGS)
 
 # =============================================================================
 # Motywy — Dark (VS Code Dark+) i Light (VS Code Light+)
@@ -268,6 +272,40 @@ def open_maybe_compressed(path: str, mode: str = "rb", buffering: int = -1) -> t
         buf_size = buffering if buffering > 0 else 1024 * 1024
         return io.BufferedReader(stream, buffer_size=buf_size)
     return stream  # type: ignore[no-any-return]
+
+
+@contextlib.contextmanager
+def open_maybe_compressed_with_raw(
+    path: str, buffering: int = -1
+) -> Iterator[tuple[typing.IO[bytes], typing.IO[bytes] | None]]:
+    """Otwiera plik do odczytu binarnego, zwracając parę (strumień_danych, surowy_uchwyt_dysku).
+
+    Dla archiwów skompresowanych surowy uchwyt pozwala śledzić postęp odczytu z dysku
+    przez raw_fh.tell(). ExitStack gwarantuje poprawne zamknięcie obu uchwytów.
+    """
+    p = path.lower()
+    with contextlib.ExitStack() as stack:
+        decomp: typing.Any
+        if p.endswith(".gz") or p.endswith(".gzip"):
+            raw_fh = stack.enter_context(open(path, "rb"))
+            decomp = stack.enter_context(gzip.GzipFile(fileobj=raw_fh, mode="rb"))
+        elif p.endswith(".bz2") or p.endswith(".bzip2"):
+            raw_fh = stack.enter_context(open(path, "rb"))
+            decomp = stack.enter_context(bz2.BZ2File(raw_fh, mode="rb"))
+        elif p.endswith(".xz") or p.endswith(".lzma") or p.endswith(".lz"):
+            raw_fh = stack.enter_context(open(path, "rb"))
+            decomp = stack.enter_context(lzma.open(raw_fh, mode="rb"))
+        else:
+            plain_fh = stack.enter_context(open(path, "rb", buffering=buffering))
+            yield plain_fh, None
+            return
+
+        if buffering != 0:
+            buf_size = buffering if buffering > 0 else 1024 * 1024
+            buffered = stack.enter_context(io.BufferedReader(decomp, buffer_size=buf_size))
+            yield buffered, raw_fh
+        else:
+            yield decomp, raw_fh
 
 
 def get_resource_path(relative_path: str) -> str:
