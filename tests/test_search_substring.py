@@ -37,7 +37,7 @@ class TestSearchSubstringHighlight:
         tab.last_search_case = False
         tab.last_search_negate = False
 
-        tab._highlight_and_scroll(1)
+        tab.viewport_controller.highlight_and_scroll(1)
 
         assert tab.text.textCursor().hasSelection() is False
         assert len(tab.search_match_extra_sels) == 2
@@ -57,7 +57,7 @@ class TestSearchSubstringHighlight:
         tab.last_search_case = True
         tab.last_search_negate = False
 
-        tab._highlight_and_scroll(0)
+        tab.viewport_controller.highlight_and_scroll(0)
 
         assert len(tab.search_match_extra_sels) == 1
         assert tab.search_match_extra_sels[0].cursor.selectedText() == "ERROR"
@@ -73,14 +73,14 @@ class TestSearchSubstringHighlight:
         tab.last_search_case = True
         tab.last_search_negate = False
 
-        tab._highlight_and_scroll(0)
+        tab.viewport_controller.highlight_and_scroll(0)
         assert len(tab.search_match_extra_sels) == 1
         assert tab.search_match_extra_sels[0].cursor.selectedText() == "ID=12345"
 
         # Regex dopasowujący pusty ciąg (np. ^) nie może zawiesić pętli ani tworzyć pustych ExtraSelection
         tab.search_pattern = r"^"
         tab.search_compiled = re.compile(r"^")
-        tab._highlight_and_scroll(0)
+        tab.viewport_controller.highlight_and_scroll(0)
         assert len(tab.search_match_extra_sels) == 0
         win.close()
 
@@ -93,7 +93,7 @@ class TestSearchSubstringHighlight:
         tab.last_search_case = False
         tab.last_search_negate = True
 
-        tab._highlight_and_scroll(0)
+        tab.viewport_controller.highlight_and_scroll(0)
         assert tab.search_extra_sel is not None
         assert len(tab.search_match_extra_sels) == 0
         win.close()
@@ -107,7 +107,7 @@ class TestSearchSubstringHighlight:
         tab.last_search_case = False
         tab.last_search_negate = False
 
-        tab._highlight_and_scroll(0)
+        tab.viewport_controller.highlight_and_scroll(0)
         assert len(tab.search_match_extra_sels) == 1
 
         tab.cmd_clear_search()

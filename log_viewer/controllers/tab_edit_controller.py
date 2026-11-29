@@ -113,8 +113,6 @@ class EditController(QObject):
             self.tab.reload_current_view()
             self.tab.refresh_status()
 
-    _revert_edit = revert_edit
-
     def _can_start_file_operation(self, thread: QThread | None) -> bool:
         try:
             if thread is not None and thread.isRunning():
@@ -198,7 +196,7 @@ class EditController(QObject):
         save_progress.setAutoClose(False)
         save_progress.setAutoReset(False)
         save_progress.setValue(0)
-        save_progress.canceled.connect(self._on_save_canceled)
+        save_progress.canceled.connect(self.on_save_canceled)
         save_progress.show()
         self.tab.save_progress = save_progress
 
@@ -216,28 +214,28 @@ class EditController(QObject):
         self._start_worker_thread(
             save_thread,
             save_worker,
-            on_progress=self._update_save_edits_progress,
-            on_finished=self._on_save_done,
-            on_error=self._on_save_error,
+            on_progress=self.update_save_edits_progress,
+            on_finished=self.on_save_done,
+            on_error=self.on_save_error,
             progress_dialog=save_progress,
             extra_done_signals=(
-                (save_worker.file_changed, self._on_save_file_changed),
-                (save_worker.compressed, self._on_save_compressed),
+                (save_worker.file_changed, self.on_save_file_changed),
+                (save_worker.compressed, self.on_save_compressed),
             ),
         )
 
     @Slot(float)
-    def _update_save_edits_progress(self, val: float) -> None:
+    def update_save_edits_progress(self, val: float) -> None:
         progress = self.tab.save_progress
         if progress is not None and not progress.wasCanceled():
             progress.setValue(int(val))
 
     @Slot()
-    def _on_save_canceled(self) -> None:
+    def on_save_canceled(self) -> None:
         self.tab.set_status(self.tab.t("st_cancelling"))
 
     @Slot(str)
-    def _on_save_done(self, _backup_path: str) -> None:
+    def on_save_done(self, _backup_path: str) -> None:
         self._close_progress_dialog(self.tab.save_progress)
         self.tab.save_progress = None
         QMessageBox.information(
@@ -245,11 +243,7 @@ class EditController(QObject):
             self.tab.t("app_title"),
             self.tab.t("msg_save_ok").format(n=len(self.tab.edit_buffer), path=self.tab.file_path),
         )
-        try:
-            cursor = self.tab.text.textCursor()
-            saved_line = self.tab.line_map[cursor.blockNumber()] if self.tab.line_map else 0
-        except (IndexError, TypeError, AttributeError, KeyError):
-            saved_line = 0
+        saved_line = self.tab.current_file_line()
         self.tab.edit_buffer.clear()
         self.tab.refresh_edits_tree()
         if self.tab.search_model is not None:
@@ -257,7 +251,7 @@ class EditController(QObject):
         self.tab.start_reindex(saved_line)
 
     @Slot(str)
-    def _on_save_error(self, err: str) -> None:
+    def on_save_error(self, err: str) -> None:
         self._close_progress_dialog(self.tab.save_progress)
         self.tab.save_progress = None
         if err == "cancelled":
@@ -268,7 +262,7 @@ class EditController(QObject):
             )
 
     @Slot(str)
-    def _on_save_file_changed(self, err: str) -> None:
+    def on_save_file_changed(self, err: str) -> None:
         self._close_progress_dialog(self.tab.save_progress)
         self.tab.save_progress = None
         choice = QMessageBox.question(
@@ -284,18 +278,14 @@ class EditController(QObject):
         if choice in (QMessageBox.StandardButton.Yes, int(QMessageBox.StandardButton.Yes)):
             self.tab.edit_buffer.clear()
             self.tab.refresh_edits_tree()
-            try:
-                cursor = self.tab.text.textCursor()
-                saved_line = self.tab.line_map[cursor.blockNumber()] if self.tab.line_map else 0
-            except (IndexError, TypeError, AttributeError, KeyError):
-                saved_line = 0
+            saved_line = self.tab.current_file_line()
             self.tab.start_reindex(saved_line)
         else:
             self.tab.refresh_status()
             QMessageBox.information(self.tab.main_window, self.tab.t("app_title"), self.tab.t("msg_save_as_suggested"))
 
     @Slot(str)
-    def _on_save_compressed(self, _err: str) -> None:
+    def on_save_compressed(self, _err: str) -> None:
         self._close_progress_dialog(self.tab.save_progress)
         self.tab.save_progress = None
         QMessageBox.warning(self.tab.main_window, self.tab.t("app_title"), self.tab.t("mi_compressed_warn"))
@@ -319,13 +309,13 @@ class EditController(QObject):
         self.tab.refresh_status()
 
     @Slot(float)
-    def _update_save_progress(self, val: float) -> None:
+    def update_save_progress(self, val: float) -> None:
         progress = self.tab.save_as_progress
         if progress is not None and not progress.wasCanceled():
             progress.setValue(int(val))
 
     @Slot()
-    def _on_save_as_done(self) -> None:
+    def on_save_as_done(self) -> None:
         self._close_progress_dialog(self.tab.save_as_progress)
         self.tab.save_as_progress = None
         path = self.tab.save_as_path or ""
@@ -336,7 +326,7 @@ class EditController(QObject):
         )
 
     @Slot(str)
-    def _on_save_as_error(self, err: str) -> None:
+    def on_save_as_error(self, err: str) -> None:
         self._close_progress_dialog(self.tab.save_as_progress)
         self.tab.save_as_progress = None
         if err == "cancelled":
@@ -378,20 +368,20 @@ class EditController(QObject):
         self._start_worker_thread(
             save_as_thread,
             save_as_worker,
-            on_progress=self._update_save_progress,
-            on_finished=self._on_save_as_done,
-            on_error=self._on_save_as_error,
+            on_progress=self.update_save_progress,
+            on_finished=self.on_save_as_done,
+            on_error=self.on_save_as_error,
             progress_dialog=save_as_progress,
         )
 
     @Slot(float)
-    def _update_export_progress(self, val: float) -> None:
+    def update_export_progress(self, val: float) -> None:
         progress = self.tab.export_progress
         if progress is not None and not progress.wasCanceled():
             progress.setValue(int(val))
 
     @Slot(int)
-    def _on_export_done(self, count: int) -> None:
+    def on_export_done(self, count: int) -> None:
         self._close_progress_dialog(self.tab.export_progress)
         self.tab.export_progress = None
         path = self.tab.export_path or ""
@@ -401,7 +391,7 @@ class EditController(QObject):
         )
 
     @Slot(str)
-    def _on_export_error(self, err: str) -> None:
+    def on_export_error(self, err: str) -> None:
         self._close_progress_dialog(self.tab.export_progress)
         self.tab.export_progress = None
         if err == "cancelled":
@@ -450,14 +440,8 @@ class EditController(QObject):
         self._start_worker_thread(
             export_thread,
             export_worker,
-            on_progress=self._update_export_progress,
-            on_finished=self._on_export_done,
-            on_error=self._on_export_error,
+            on_progress=self.update_export_progress,
+            on_finished=self.on_export_done,
+            on_error=self.on_export_error,
             progress_dialog=export_progress,
         )
-
-    # Publiczne aliasy metod kontrolera
-    on_save_done = _on_save_done
-    on_save_error = _on_save_error
-    on_save_file_changed = _on_save_file_changed
-    on_save_compressed = _on_save_compressed

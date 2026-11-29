@@ -34,11 +34,13 @@ class _CountingIndexer:
 
 # noinspection PyProtectedMember
 def _run_search_and_wait(window: LogViewerWindow, pattern: str = "hello") -> None:
+    tab = window.tabs.currentWidget()
+    assert isinstance(tab, LogTab)
     window.search_entry.setText(pattern)
     window.cmd_find_next()
     for _ in range(200):
         QtWidgets.QApplication.processEvents()
-        if window._search_results_all:
+        if tab.search_results_all:
             break
         time.sleep(0.05)
     time.sleep(0.1)
@@ -63,9 +65,8 @@ def _apply_error_filter_and_wait(window: LogViewerWindow, tab: LogTab) -> None:
 def app_instance(tmp_path: Path):
     """Tworzy instancję aplikacji z plikiem testowym w nowej zakładce.
 
-    Po refactorze na tabbed interface, plik jest ładowany do LogTab wewnątrz
-    QTabWidget. Atrybuty tab-specyficzne (text, position_slider, _search_*, etc.)
-    są delegowane z LogViewerWindow do aktywnej zakładki przez __getattr__.
+    Plik jest ładowany do LogTab wewnątrz QTabWidget (aktywna zakładka
+    dostępna przez window.tabs.currentWidget()).
     """
     if QtWidgets.QApplication.instance() is None:
         QtWidgets.QApplication(sys.argv)
@@ -83,7 +84,7 @@ def app_instance(tmp_path: Path):
     tab = window._new_tab()
     idx = LineIndexer(test_file, encoding="utf-8")
     tab.file_path = test_file
-    tab._on_index_done(idx)
+    tab.file_controller.on_index_done(idx)
     QtWidgets.QApplication.processEvents()
 
     yield window, test_file
@@ -295,91 +296,88 @@ class TestSearchFlow:
     def test_search_finds_results(self, app_instance):
         """Wyszukiwanie znajduje wyniki i populuje panel."""
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
-        # noinspection PyProtectedMember
-        assert len(window._search_results) == 500
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 0
+        assert len(tab.search_results) == 500
+        assert tab.search_result_index == 0
 
     def test_find_next_navigates(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 0
+        assert tab.search_result_index == 0
         window.cmd_find_next()
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 1
+        assert tab.search_result_index == 1
         window.cmd_find_next()
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 2
+        assert tab.search_result_index == 2
 
     def test_find_prev_navigates(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
         # Najpierw przejdź do przodu
         window.cmd_find_next()
         window.cmd_find_next()
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 2
+        assert tab.search_result_index == 2
         # Teraz wstecz
         window.cmd_find_prev()
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 1
+        assert tab.search_result_index == 1
 
     def test_find_next_wrap_around(self, app_instance):
         window, _ = app_instance
         _run_search_and_wait(window, "hello")
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         # Skocz do ostatniego
-        # noinspection PyProtectedMember
-        window._navigate_to_search_result(len(window._search_results) - 1)
+        tab.search_controller.navigate_to_search_result(len(tab.search_results) - 1)
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == len(window._search_results) - 1
+        assert tab.search_result_index == len(tab.search_results) - 1
         # Następny powinien wrócić na początek
         window.cmd_find_next()
         QtWidgets.QApplication.processEvents()
-        # noinspection PyProtectedMember
-        assert window._search_result_index == 0
+        assert tab.search_result_index == 0
 
     def test_search_no_results(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         with patch.object(QtWidgets.QMessageBox, "information"):
             window.search_entry.setText("NONEXISTENT_XYZ_12345")
             window.cmd_find_next()
             for _ in range(200):
                 QtWidgets.QApplication.processEvents()
-                # noinspection PyProtectedMember
-                if not window._search_engine or not window._search_engine.is_running():
+                if not tab.search_engine or not tab.search_engine.is_running():
                     break
                 time.sleep(0.05)
             QtWidgets.QApplication.processEvents()
-            # noinspection PyProtectedMember
-            assert len(window._search_results) == 0
+            assert len(tab.search_results) == 0
 
     def test_search_result_click_navigates(self, app_instance):
         window, _ = app_instance
         _run_search_and_wait(window, "hello")
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         # Kliknij wynik 10
-        # noinspection PyProtectedMember
-        if len(window._search_results) > 10:
-            # noinspection PyProtectedMember
-            model_index = window._search_model.index(10, 0)
-            # noinspection PyProtectedMember
-            window._on_search_result_clicked(model_index)
+        if len(tab.search_results) > 10 and tab.search_model is not None:
+            model_index = tab.search_model.index(10, 0)
+            tab.search_controller.on_search_result_clicked(model_index)
             QtWidgets.QApplication.processEvents()
-            # noinspection PyProtectedMember
-            assert window._search_result_index == 10
+            assert tab.search_result_index == 10
 
     def test_search_pattern_changed_triggers_new_search(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         # Pierwsze wyszukiwanie
         _run_search_and_wait(window, "hello")
-        # noinspection PyProtectedMember
-        assert len(window._search_results) == 500
+        assert len(tab.search_results) == 500
 
         # Zmień wzorzec — powinno uruchomić nowe wyszukiwanie
         window.search_entry.setText("ERROR")
@@ -387,37 +385,39 @@ class TestSearchFlow:
         window.cmd_find_next()
         for _ in range(200):
             QtWidgets.QApplication.processEvents()
-            # noinspection PyProtectedMember
-            if window._search_results and len(window._search_results) != 500:
+            if tab.search_results and len(tab.search_results) != 500:
                 break
             time.sleep(0.05)
         QtWidgets.QApplication.processEvents()
         # ERROR = 1/4 linii = 125
-        # noinspection PyProtectedMember
-        assert len(window._search_results) == 125
+        assert len(tab.search_results) == 125
 
     def test_search_results_label_updated(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
-        # noinspection PyProtectedMember
-        label = window._search_results_label.text()
+        label = tab.search_results_label.text()
         assert "500" in label
         assert "1/500" in label  # current = 1 (1-indexed)
 
     def test_search_results_model_populated(self, app_instance):
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
-        # noinspection PyProtectedMember
-        assert window._search_model.rowCount() == 500
+        assert tab.search_model is not None
+        assert tab.search_model.rowCount() == 500
 
     def test_search_highlight_in_text(self, app_instance):
         """Po wyszukiwaniu bieżący wynik jest podświetlony w Text widget."""
         window, _ = app_instance
+        tab = window.tabs.currentWidget()
+        assert isinstance(tab, LogTab)
         _run_search_and_wait(window, "hello")
-        sels = window.text.extraSelections()
+        sels = tab.text.extraSelections()
         assert len(sels) >= 1
-        # noinspection PyProtectedMember
-        search_active_color = QtGui.QColor(window._theme_colors["search_active"]).name()
+        search_active_color = QtGui.QColor(tab.theme_colors["search_active"]).name()
         has_orange = any(s.format.background().color().name() == search_active_color for s in sels)
         assert has_orange, "Current search result should have orange background (search_active)"
 

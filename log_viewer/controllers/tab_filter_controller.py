@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QThread, Slot
 from PySide6.QtWidgets import QMessageBox
@@ -10,11 +10,14 @@ from log_viewer.bitset import Bitset, bisect_left_custom
 from log_viewer.filter_engine import FilterEngine
 from log_viewer.workers import FilterWorker
 
+if TYPE_CHECKING:
+    from log_viewer.log_tab import LogTab
+
 
 class FilterController(QObject):
-    def __init__(self, tab: Any) -> None:
+    def __init__(self, tab: LogTab) -> None:
         super().__init__(tab)
-        self.tab = tab
+        self.tab: LogTab = tab
         self._is_reapplying_filter: bool = False
         self._reapply_saved_line: int = 0
 
@@ -109,21 +112,21 @@ class FilterController(QObject):
         self.tab.start_filter_worker_thread(
             self.tab.filter_thread,
             self.tab.filter_worker,
-            self._on_filter_progress,
-            self._on_filter_done,
+            self.on_filter_progress,
+            self.on_filter_done,
         )
         self.tab.set_status(self.tab.fmt("st_filtering", pct=0.0, hits=0))
         return True
 
     @Slot(float, int, str, object)
-    def _on_filter_progress(self, pct: float, hits: int, state: str, _partial_results: object = None) -> None:
+    def on_filter_progress(self, pct: float, hits: int, state: str, _partial_results: object = None) -> None:
         if state == "context":
             self.tab.set_status(self.tab.t("st_context_building"))
             return
         self.tab.set_status(self.tab.fmt("st_filtering", pct=f"{pct:.1f}", hits=hits))
 
     @Slot(object, object, object, object, object, object)
-    def _on_filter_done(
+    def on_filter_done(
         self,
         results_data: Any,
         context_lines: Any,
@@ -201,14 +204,14 @@ class FilterController(QObject):
         finally:
             self.tab.ignore_scroll_events = False
 
-        self.tab.set_status(self.tab.fmt("st_filtered", hits=len(results), total=self.tab.indexer.line_count))
+        self.tab.set_status(self.tab.fmt("st_filtered", hits=len(results), total=self.tab.line_count))
 
     def _reset_filter_cache(self) -> None:
         self.tab.filter_hit_text_map = {}
         self.tab.filter_hit_lines = set()
         self.tab.filter_all_lines = None
 
-    def _update_filter_cache(self) -> None:
+    def update_filter_cache(self) -> None:
         if not self.tab.filter_active or not self.tab.filter_results:
             self._reset_filter_cache()
 
@@ -237,8 +240,3 @@ class FilterController(QObject):
         else:
             self.tab.update_position_slider()
         self.tab.refresh_status()
-
-    # Publiczne aliasy metod kontrolera
-    on_filter_progress = _on_filter_progress
-    on_filter_done = _on_filter_done
-    update_filter_cache = _update_filter_cache

@@ -39,10 +39,10 @@ def test_reload_preserves_filter_state(temp_log_file, tmp_path: Path):
         with patch.object(controller, "open_file") as mock_open:
             tab.cmd_reload()
             # Sprawdzamy czy zostawiło flage na uruchomienie filter
-            assert tab._pending_reload_filter is True
+            assert tab.pending_reload_filter is True
 
             # open_file powinno zostać wywołane z preserve_state=True
-            mock_open.assert_called_once_with(path, tab._assigned_title, preserve_state=True)
+            mock_open.assert_called_once_with(path, tab.assigned_title, preserve_state=True)
 
         tab.close()
     finally:
@@ -63,10 +63,10 @@ def test_open_file_cleans_up_threads(temp_log_file, tmp_path: Path):
             # Symulacja istniejacych pracujących watkow i workerów (podmieniamy żeby sprawdzić jak reaguje)
             mock_thread = MagicMock()
             mock_thread.isRunning.return_value = True
-            tab._indexer_thread = mock_thread
+            tab.indexer_thread = mock_thread
 
             mock_worker = MagicMock()
-            tab._indexer_worker = mock_worker
+            tab.indexer_worker = mock_worker
 
             # Ponownie otwieramy ten sam plik
             controller: FileController = tab.file_controller

@@ -24,7 +24,7 @@ def test_dnd_multiple_files(qtbot, tmp_path):
     paths = [str(file1), str(file2), str(file3)]
 
     # Symulacja przeciągnięcia
-    window._on_files_dropped(paths)
+    window.on_files_dropped(paths)
 
     # Poczekaj aż wszystkie pliki zostaną załadowane (kolejka pusta, brak aktywnej karty dnd)
     def check_finished():
@@ -51,7 +51,7 @@ def test_dnd_large_file_over_50mb(qtbot, tmp_path):
     qtbot.waitUntil(window.isVisible)
 
     initial_tabs = window.tabs.count()
-    window._on_files_dropped([str(large_file)])
+    window.on_files_dropped([str(large_file)])
 
     def check_finished():
         assert len(window._dnd_queue) == 0
@@ -77,7 +77,7 @@ def test_dnd_cancel_queue_calls_cancel_indexing(qtbot, tmp_path):
     qtbot.waitUntil(window.isVisible)
 
     initial_tabs = window.tabs.count()
-    window._on_files_dropped([str(large_file), str(second_file)])
+    window.on_files_dropped([str(large_file), str(second_file)])
 
     current_tab = window._dnd_current_tab
     assert current_tab is not None

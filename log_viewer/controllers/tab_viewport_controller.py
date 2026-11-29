@@ -38,27 +38,17 @@ class ViewportController(QObject):
         self._context_widget_lines: list[int] = []
         self._filter_hit_widget_lines: list[int] = []
 
-    def rebuild_extra_selections(self) -> None:
-        """Publiczny interfejs do przebudowywania zaznaczeń dodatkowych."""
-        self._rebuild_extra_selections()
-
-    def update_current_line_highlight(self, force: bool = False) -> None:
-        """Publiczny interfejs do aktualizacji podświetlenia bieżącej linii."""
-        self._update_current_line_highlight(force=force)
-
-    def goto_file_line(self, ln: int, is_filtered_index: bool = False) -> None:
-        """Publiczny interfejs nawigacji do linii pliku."""
-        self._goto_file_line(ln, is_filtered_index=is_filtered_index)
-
-    def reload_current_view(self) -> None:
-        """Publiczny interfejs do przeładowania bieżącego widoku."""
-        self._reload_current_view()
+    def current_file_line(self) -> int:
+        """Zwraca numer linii pliku odpowiadający bieżącej pozycji kursora (lub 0)."""
+        try:
+            cursor = self.tab.text.textCursor()
+            line_map = self.tab.line_map
+            return line_map[cursor.blockNumber()] if line_map else 0
+        except (IndexError, TypeError, AttributeError, KeyError):
+            return 0
 
     def load_window(self, at_line: int, force_reload: bool = False) -> None:
-        """Publiczny interfejs do załadowania okna linii do widoku edytora."""
-        self._load_window(at_line, force_reload=force_reload)
-
-    def _load_window(self, at_line: int, force_reload: bool = False) -> None:
+        """Ładuje okno linii do widoku edytora."""
         indexer = self.tab.indexer
         if not indexer:
             return
@@ -92,12 +82,12 @@ class ViewportController(QObject):
             QApplication.processEvents()
 
         try:
-            self._load_window_impl(at_line)
+            self.load_window_impl(at_line)
         finally:
             if progress:
                 progress.close()
 
-    def _get_filtered_lines(self, chunk_lines: Sequence[int]) -> list[tuple[int, str]]:
+    def get_filtered_lines(self, chunk_lines: Sequence[int]) -> list[tuple[int, str]]:
         indexer = self.tab.indexer
         if not chunk_lines or not indexer:
             return []
@@ -111,7 +101,7 @@ class ViewportController(QObject):
                 lines.append((ln, context_text_map[ln]))
         return lines
 
-    def _load_window_impl(self, at_line: int) -> None:
+    def load_window_impl(self, at_line: int) -> None:
         indexer = self.tab.indexer
         edit_buffer = self.tab.edit_buffer
         if indexer is None or edit_buffer is None:
@@ -122,7 +112,7 @@ class ViewportController(QObject):
             n = len(all_lines)
             start = max(0, min(at_line, max(0, n - 1)))
             chunk_lines = all_lines[start : start + self.tab.window_size_lines] if n > 0 else []
-            lines = self._get_filtered_lines(chunk_lines)
+            lines = self.get_filtered_lines(chunk_lines)
         else:
             start = max(0, min(at_line, max(0, indexer.line_count - 1)))
             lines = indexer.read_lines(start, self.tab.window_size_lines)
@@ -140,7 +130,7 @@ class ViewportController(QObject):
         filter_hit_widget_lines: list[int] = []
 
         for i, (ln, text) in enumerate(lines):
-            display_text, tags = self._prepare_line_for_display(ln, text)
+            display_text, tags = self.prepare_line_for_display(ln, text)
             text_parts.append(display_text)
             for tag in tags:
                 if tag not in tag_data:
@@ -168,7 +158,7 @@ class ViewportController(QObject):
         while block.isValid():
             for tag, indices_set in tag_lines_set.items():
                 if i in indices_set:
-                    self._apply_line_format(block, tag)
+                    self.apply_line_format(block, tag)
             block = block.next()
             i += 1
 
@@ -180,9 +170,9 @@ class ViewportController(QObject):
         self.tab.search_match_extra_sels = []
         self.tab.text.set_line_map(line_map)
 
-        self._rebuild_extra_selections()
+        self.rebuild_extra_selections()
 
-        self._update_position_slider()
+        self.update_position_slider()
 
         if not self.tab.minimap_update_timer.isActive():
             self.tab.minimap_update_timer.start(100)
@@ -196,12 +186,12 @@ class ViewportController(QObject):
         self.tab.refresh_status()
         self.tab.is_loading = False
         self.tab.last_edge_load_time = 0.0
-        self._update_current_line_highlight()
+        self.update_current_line_highlight()
 
-    def _rebuild_extra_selections(self) -> None:
+    def rebuild_extra_selections(self) -> None:
         """Przebudowuje _static_extra_sels i listy indeksów widgetowych
-        na podstawie bieżącego line_map. Wywoływana po _load_window_impl,
-        _append_lines i _prepend_lines, aby doładowane linie też miały
+        na podstawie bieżącego line_map. Wywoływana po load_window_impl,
+        append_lines i prepend_lines, aby doładowane linie też miały
         poprawne podświetlenie filtra i kontekstu."""
         line_map = self.tab.line_map
         if not line_map:
@@ -287,7 +277,7 @@ class ViewportController(QObject):
             block = block.next()
             i += 1
 
-    def _prepare_line_for_display(self, file_line_no: int, original_text: str) -> tuple[str, list[str]]:
+    def prepare_line_for_display(self, file_line_no: int, original_text: str) -> tuple[str, list[str]]:
         is_edited = False
         if getattr(self.tab, "edit_buffer", None) is not None:
             is_edited = self.tab.edit_buffer.has(file_line_no)
@@ -302,7 +292,7 @@ class ViewportController(QObject):
             tags.append(TAG_TRUNCATED)
         return display_text, tags
 
-    def _apply_line_format(self, block: QtGui.QTextBlock, tag: str) -> None:
+    def apply_line_format(self, block: QtGui.QTextBlock, tag: str) -> None:
         if not block.isValid():
             return
         cursor = QtGui.QTextCursor(block)
@@ -315,12 +305,12 @@ class ViewportController(QObject):
             fmt.setFont(font)
         cursor.setBlockCharFormat(fmt)
 
-    def _check_edges(self) -> None:
+    def check_edges(self) -> None:
         if not self.tab.indexer or self.tab.is_loading:
             return
         self.tab.edge_load_timer.start()
 
-    def _do_check_edges(self) -> None:
+    def do_check_edges(self) -> None:
         indexer = self.tab.indexer
         line_map = self.tab.line_map
         if not indexer or not line_map or self.tab.is_loading:
@@ -346,13 +336,13 @@ class ViewportController(QObject):
                         self.tab.ignore_scroll_events = True
                         try:
                             chunk_lines = filter_lines[idx : idx + self.tab.window_size_lines]
-                            new_lines = self._get_filtered_lines(chunk_lines)
+                            new_lines = self.get_filtered_lines(chunk_lines)
                             if new_lines:
                                 self.tab.last_edge_load_time = time.time()
-                                self._append_lines(new_lines)
+                                self.append_lines(new_lines)
                         finally:
                             self.tab.is_loading = False
-                            self._update_current_line_highlight()
+                            self.update_current_line_highlight()
                             QtCore.QTimer.singleShot(150, lambda: setattr(self.tab, "ignore_scroll_events", False))
                 else:
                     next_start = current_last_line + 1
@@ -363,10 +353,10 @@ class ViewportController(QObject):
                             new_lines = indexer.read_lines(next_start, self.tab.window_size_lines)
                             if new_lines:
                                 self.tab.last_edge_load_time = time.time()
-                                self._append_lines(new_lines)
+                                self.append_lines(new_lines)
                         finally:
                             self.tab.is_loading = False
-                            self._update_current_line_highlight()
+                            self.update_current_line_highlight()
                             QtCore.QTimer.singleShot(150, lambda: setattr(self.tab, "ignore_scroll_events", False))
 
             elif value <= 1000 and line_map and line_map[0] > 0:
@@ -381,14 +371,14 @@ class ViewportController(QObject):
                         try:
                             start_idx = max(0, idx - self.tab.window_size_lines)
                             chunk_lines = filter_lines[start_idx:idx]
-                            new_lines = self._get_filtered_lines(chunk_lines)
+                            new_lines = self.get_filtered_lines(chunk_lines)
                             if new_lines:
                                 self.tab.last_edge_load_time = time.time()
-                                self._prepend_lines(new_lines)
+                                self.prepend_lines(new_lines)
                         finally:
                             self.tab.ignore_scroll_events = False
                             self.tab.is_loading = False
-                            self._update_current_line_highlight()
+                            self.update_current_line_highlight()
                 else:
                     prev_start = max(0, current_first_line - self.tab.window_size_lines)
                     if current_first_line > 0:
@@ -398,17 +388,17 @@ class ViewportController(QObject):
                             new_lines = indexer.read_lines(prev_start, current_first_line - prev_start)
                             if new_lines:
                                 self.tab.last_edge_load_time = time.time()
-                                self._prepend_lines(new_lines)
+                                self.prepend_lines(new_lines)
                         finally:
                             self.tab.ignore_scroll_events = False
                             self.tab.is_loading = False
-                            self._update_current_line_highlight()
+                            self.update_current_line_highlight()
         except (AttributeError, IndexError, ValueError, TypeError, RuntimeError):
             self.tab.is_loading = False
-            self._update_current_line_highlight()
+            self.update_current_line_highlight()
             QtCore.QTimer.singleShot(150, lambda: setattr(self.tab, "ignore_scroll_events", False))
 
-    def _append_lines(self, new_lines: list[tuple[int, str]]) -> None:
+    def append_lines(self, new_lines: list[tuple[int, str]]) -> None:
         if not new_lines:
             return
 
@@ -423,11 +413,11 @@ class ViewportController(QObject):
             cursor.setCharFormat(QtGui.QTextCharFormat())
             cursor.beginEditBlock()
             for ln, text in new_lines:
-                display_text, tags = self._prepare_line_for_display(ln, text)
+                display_text, tags = self.prepare_line_for_display(ln, text)
                 cursor.insertText("\n" + display_text)
                 block = cursor.block()
                 for tag in tags:
-                    self._apply_line_format(block, tag)
+                    self.apply_line_format(block, tag)
                 line_map.append(ln)
             cursor.endEditBlock()
             if len(line_map) > self.tab.max_display_lines:
@@ -445,14 +435,14 @@ class ViewportController(QObject):
 
             self.tab.line_map = line_map
             self.tab.text.set_line_map(line_map)
-            self._rebuild_extra_selections()
-            self._update_current_line_highlight(force=True)
+            self.rebuild_extra_selections()
+            self.update_current_line_highlight(force=True)
             scrollbar.setValue(max(0, old_value))
-            self._update_position_slider()
+            self.update_position_slider()
         finally:
             scrollbar.blockSignals(old_signals_blocked)
 
-    def _prepend_lines(self, new_lines: list[tuple[int, str]]) -> None:
+    def prepend_lines(self, new_lines: list[tuple[int, str]]) -> None:
         if not new_lines:
             return
 
@@ -467,14 +457,14 @@ class ViewportController(QObject):
             cursor.setCharFormat(QtGui.QTextCharFormat())
             cursor.beginEditBlock()
             for ln, text in reversed(new_lines):
-                display_text, tags = self._prepare_line_for_display(ln, text)
+                display_text, tags = self.prepare_line_for_display(ln, text)
                 cursor.insertText(display_text + "\n")
             for i, (ln, text) in enumerate(new_lines):
-                display_text, tags = self._prepare_line_for_display(ln, text)
+                display_text, tags = self.prepare_line_for_display(ln, text)
                 block = cursor.document().findBlockByNumber(i)
                 if block.isValid():
                     for tag in tags:
-                        self._apply_line_format(block, tag)
+                        self.apply_line_format(block, tag)
             cursor.endEditBlock()
             new_line_map = [ln for (ln, _t) in new_lines] + line_map
             if len(new_line_map) > self.tab.max_display_lines:
@@ -497,40 +487,40 @@ class ViewportController(QObject):
                 new_line_map = new_line_map[: self.tab.max_display_lines]
             self.tab.line_map = new_line_map
             self.tab.text.set_line_map(new_line_map)
-            self._rebuild_extra_selections()
-            self._update_current_line_highlight(force=True)
+            self.rebuild_extra_selections()
+            self.update_current_line_highlight(force=True)
             try:
                 idx = bisect.bisect_left(new_line_map, old_first_file_line)
                 if idx != len(new_line_map) and new_line_map[idx] == old_first_file_line:
                     self.tab.text.verticalScrollBar().setValue(idx + old_val)
             except (AttributeError, IndexError, ValueError, TypeError):
                 pass
-            self._update_position_slider()
+            self.update_position_slider()
         finally:
             scrollbar.blockSignals(old_signals_blocked)
 
-    def _on_user_scrolled(self) -> None:
+    def on_user_scrolled(self) -> None:
         if self.tab.follow_active:
             self.tab.cmd_toggle_follow()
 
-    def _on_scroll_changed(self, _value: int) -> None:
+    def on_scroll_changed(self, _value: int) -> None:
         if not self.tab.indexer or not self.tab.line_map or self.tab.is_loading or self.tab.ignore_scroll_events:
             return
         self.tab.scroll_debounce_timer.start()
 
-    def _on_minimap_click(self, line_no: int) -> None:
+    def on_minimap_click(self, line_no: int) -> None:
         indexer = self.tab.indexer
         if not indexer or line_no < 0:
             return
         filter_lines = self.tab.filter_all_lines
         if self.tab.filter_active and filter_lines is not None:
             line_no = min(line_no, len(filter_lines) - 1)
-            self._goto_file_line(line_no, is_filtered_index=True)
+            self.goto_file_line(line_no, is_filtered_index=True)
         else:
             line_no = min(line_no, indexer.line_count - 1)
-            self._goto_file_line(line_no)
+            self.goto_file_line(line_no)
 
-    def _update_slider_from_scroll(self) -> None:
+    def update_slider_from_scroll(self) -> None:
         indexer = self.tab.indexer
         line_map = self.tab.line_map
         if not indexer or not line_map or self.tab.is_loading:
@@ -558,7 +548,7 @@ class ViewportController(QObject):
         except (AttributeError, IndexError, ValueError, TypeError, ZeroDivisionError, RuntimeError):
             pass
 
-    def _update_position_slider(self) -> None:
+    def update_position_slider(self) -> None:
         indexer = self.tab.indexer
         if not indexer or indexer.line_count == 0:
             self.tab.pct_label.setText("0%")
@@ -595,8 +585,6 @@ class ViewportController(QObject):
             return self.tab.window_lines[widget_line_idx][1]
         return ""
 
-    _get_display_text = get_display_text
-
     def _find_line_search_matches(self, line_text: str) -> list[tuple[int, int]]:
         """Zwraca listę niepustych przedziałów (start, end) dopasowań wyszukiwania w podanym tekście linii."""
         if not line_text or self.tab.last_search_negate:
@@ -629,7 +617,7 @@ class ViewportController(QObject):
             pos = idx + pat_len
         return matches
 
-    def _highlight_and_scroll(self, widget_line_no: int) -> None:
+    def highlight_and_scroll(self, widget_line_no: int) -> None:
         block = self.tab.text.document().findBlockByNumber(widget_line_no)
         block_cursor = QtGui.QTextCursor(block)
         sel_cursor = QtGui.QTextCursor(block_cursor)
@@ -686,10 +674,10 @@ class ViewportController(QObject):
             self.tab.text.setTextCursor(block_cursor)
             self.tab.text.ensureCursorVisible()
 
-        self._update_current_line_highlight()
+        self.update_current_line_highlight()
         self.tab.text.viewport().update()
 
-    def _update_current_line_highlight(self, force: bool = False) -> None:
+    def update_current_line_highlight(self, force: bool = False) -> None:
         if self.tab.is_loading and not force:
             return
 
@@ -769,9 +757,9 @@ class ViewportController(QObject):
         filter_lines = self.tab.filter_all_lines
         if self.tab.filter_active and filter_lines is not None:
             idx = bisect_left_custom(filter_lines, line_no)
-            self._load_window(at_line=idx)
+            self.load_window(at_line=idx)
         else:
-            self._load_window(at_line=line_no)
+            self.load_window(at_line=line_no)
         self.tab.text.verticalScrollBar().setValue(0)
         cursor = self.tab.text.textCursor()
         cursor.movePosition(QtGui.QTextCursor.MoveOperation.Start)
@@ -781,7 +769,7 @@ class ViewportController(QObject):
         if not self.tab.indexer:
             return
         self.tab.cancel_follow_if_active()
-        self._load_window(at_line=0)
+        self.load_window(at_line=0)
         self.tab.text.verticalScrollBar().setValue(0)
         cursor = self.tab.text.textCursor()
         cursor.movePosition(QtGui.QTextCursor.MoveOperation.Start)
@@ -796,11 +784,11 @@ class ViewportController(QObject):
         if self.tab.filter_active and filter_lines is not None:
             total = max(1, len(filter_lines))
             start = max(0, total - self.tab.window_size_lines)
-            self._load_window(at_line=start)
+            self.load_window(at_line=start)
         else:
             total = max(1, indexer.line_count)
             start = max(0, total - self.tab.window_size_lines)
-            self._load_window(at_line=start)
+            self.load_window(at_line=start)
 
         scrollbar = self.tab.text.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
@@ -808,7 +796,7 @@ class ViewportController(QObject):
         cursor.movePosition(QtGui.QTextCursor.MoveOperation.End)
         self.tab.text.setTextCursor(cursor)
 
-    def _goto_file_line(self, ln: int, is_filtered_index: bool = False) -> None:
+    def goto_file_line(self, ln: int, is_filtered_index: bool = False) -> None:
         self.tab.cancel_follow_if_active()
         offset = self.tab.window_size_lines // 2
 
@@ -842,11 +830,11 @@ class ViewportController(QObject):
         if self.tab.filter_active and filter_lines is not None:
             idx = ln if is_filtered_index else bisect_left_custom(filter_lines, ln)
             start_idx = max(0, idx - offset)
-            self._load_window(at_line=start_idx)
+            self.load_window(at_line=start_idx)
             target_file_ln = filter_lines[idx] if 0 <= idx < len(filter_lines) else -1
         else:
             start_ln = max(0, ln - offset)
-            self._load_window(at_line=start_ln)
+            self.load_window(at_line=start_ln)
             target_file_ln = ln
 
         current_line_map = self.tab.line_map if self.tab.line_map is not None else []
@@ -865,7 +853,7 @@ class ViewportController(QObject):
             new_cur = QtGui.QTextCursor(block)
             self.tab.text.setTextCursor(new_cur)
 
-    def _reload_current_view(self) -> None:
+    def reload_current_view(self) -> None:
         if not self.tab.indexer:
             return
         scrollbar = self.tab.text.verticalScrollBar()
@@ -892,24 +880,7 @@ class ViewportController(QObject):
                 else:
                     top_line = file_line
 
-        self._load_window(at_line=top_line, force_reload=True)
+        self.load_window(at_line=top_line, force_reload=True)
         # Ponieważ okno zaczyna się dokładnie w miejscu widocznej wcześniej linii,
         # suwak wewnątrz nowo utworzonego widoku powinien być na samej górze.
         scrollbar.setValue(0)
-
-    # Publiczne aliasy metod kontrolera
-    get_filtered_lines = _get_filtered_lines
-    load_window_impl = _load_window_impl
-    prepare_line_for_display = _prepare_line_for_display
-    apply_line_format = _apply_line_format
-    check_edges = _check_edges
-    do_check_edges = _do_check_edges
-    append_lines = _append_lines
-    prepend_lines = _prepend_lines
-    on_user_scrolled = _on_user_scrolled
-    on_scroll_changed = _on_scroll_changed
-    on_minimap_click = _on_minimap_click
-    update_slider_from_scroll = _update_slider_from_scroll
-    update_position_slider = _update_position_slider
-    highlight_and_scroll = _highlight_and_scroll
-    get_display_text = _get_display_text

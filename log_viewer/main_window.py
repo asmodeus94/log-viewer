@@ -1,4 +1,4 @@
-"""app.py — LogTab (per-file widget) + LogViewerWindow (tabbed controller)."""
+"""main_window.py — LogViewerWindow (główne okno z zakładkami)."""
 
 from __future__ import annotations
 
@@ -60,16 +60,12 @@ from .widgets import ExpandingLineEdit, SettingsDialog
 class LogViewerWindow(QMainWindow):
     """Główna aplikacja PySide6 — kontroler zarządzający zakładkami.
 
-    Per-tab cleanup pattern (w LogTab.close / open_file / cmd_save_edits):
-        self._indexer_worker.deleteLater
-        self._filter_worker.deleteLater
-        self._save_worker.deleteLater
-        self._indexer_thread.deleteLater
-        self._filter_thread.deleteLater
-        self._save_thread.deleteLater
+    Per-tab cleanup pattern (w LogTab.close / FileController / EditController):
+        indexer_worker.deleteLater / filter_worker.deleteLater / save_worker.deleteLater
+        indexer_thread.deleteLater / filter_thread.deleteLater / save_thread.deleteLater
 
     Ostrzeżenie o czasie zapisu dla dużych plików (est_seconds / save_warning /
-    "zapis potrwa") znajduje się w LogTab.cmd_save_edits.
+    "zapis potrwa") znajduje się w EditController.cmd_save_edits.
     """
 
     # UI elements type hints (toolbar widgets)
@@ -128,7 +124,7 @@ class LogViewerWindow(QMainWindow):
         self.font_size: int = int(self.config.get("font_size", 10))
 
         # Aktywny motyw (dark/light) — wykrywany z systemu
-        self.theme: dict = THEME_DARK
+        self.theme: dict[str, str] = THEME_DARK
         self._is_restoring_toolbar: bool = False
 
         self._dnd_queue: list[str] = []
@@ -146,7 +142,7 @@ class LogViewerWindow(QMainWindow):
         self._rebuild_menubar()
 
         self._apply_language()
-        self._apply_theme()
+        self.apply_theme()
 
         self.statusBar().showMessage(self.t("st_ready"))
 
@@ -168,34 +164,12 @@ class LogViewerWindow(QMainWindow):
                 return True
         return super().eventFilter(watched, event)
 
-    # ------------------------------------------------------------------ delegation
-    def __getattr__(self, name: str) -> Any:
-        """Deleguje tab-specific atrybuty/metody do aktywnej zakładki.
-
-        Wywoływane tylko gdy normalne wyszukiwanie atrybutu zawiedzie.
-        Dzięki temu `window.text`, `window.position_slider`, `window._search_results`,
-        `window._load_window()`, `window._on_index_done()` itp. działają tak samo
-        jak przed refaktorem (delegując do aktywnej zakładki).
-        """
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        tabs = getattr(self, "tabs", None)
-        if not isinstance(tabs, QtWidgets.QTabWidget):
-            raise AttributeError(name)
-        tab = tabs.currentWidget()
-        if tab is None:
-            raise AttributeError(name)
-        return getattr(tab, name)
-
-    def _delegate_to_tab(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        """Woła metodę na aktywnej zakładce. No-op jeśli brak zakładki."""
+    # ------------------------------------------------------------------ tabs
+    def current_tab(self) -> LogTab | None:
+        """Zwraca aktywną zakładkę LogTab lub None, jeśli brak kart."""
         tab = self.tabs.currentWidget()
-        if not isinstance(tab, LogTab):
-            return None
-        method: Any = getattr(tab, method_name, None)
-        if callable(method):
-            # noinspection PyCallingNonCallable
-            return method(*args, **kwargs)
+        if isinstance(tab, LogTab):
+            return tab
         return None
 
     # ------------------------------------------------------------------ i18n
@@ -204,9 +178,6 @@ class LogViewerWindow(QMainWindow):
 
     def fmt(self, msg_key: str, **kw: Any) -> str:
         return self.t(msg_key).format(**kw)
-
-    def _fmt(self, msg_key: str, **kw: Any) -> str:
-        return self.fmt(msg_key, **kw)
 
     def set_language(self, lang: str) -> None:
         if lang not in I18N:
@@ -271,7 +242,7 @@ class LogViewerWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
     @staticmethod
-    def _detect_system_theme() -> dict:
+    def _detect_system_theme() -> dict[str, str]:
         """Wykrywa motyw systemowy (dark/light) i zwraca odpowiedni THEME."""
         try:
             hints = QGuiApplication.styleHints()
@@ -294,7 +265,7 @@ class LogViewerWindow(QMainWindow):
         return THEME_DARK
 
     @staticmethod
-    def _create_palette(theme: dict) -> QPalette:
+    def _create_palette(theme: dict[str, str]) -> QPalette:
         pal = QPalette()
         bg_panel = QColor(theme["bg_panel"])
         bg_input = QColor(theme["bg_input"])
@@ -340,9 +311,6 @@ class LogViewerWindow(QMainWindow):
         return pal
 
     def apply_theme(self) -> None:
-        self._apply_theme()
-
-    def _apply_theme(self) -> None:
         """Aplikuje motyw (dark lub light) zgodny z systemem operacyjnym."""
         self.theme = self._detect_system_theme()
         t = self.theme
@@ -635,7 +603,7 @@ class LogViewerWindow(QMainWindow):
     def _create_entry_row(
         self,
         label_key: str,
-        on_return: Any,
+        on_return: Callable[[], object],
         layout: QGridLayout,
     ) -> tuple[QLabel, ExpandingLineEdit]:
         lbl = QLabel(self.t(label_key))
@@ -1185,79 +1153,112 @@ class LogViewerWindow(QMainWindow):
     # ---------------------------------------------- delegated cmd_* methods ---
     # Te metody są definiowane na oknie aby toolbar/menubar mogły się do nich
     # podpiąć przy budowie UI (zanim istnieje jakakolwiek zakładka). Delegują
-    # wywołanie do aktywnej zakładki (tabs.currentWidget()).
+    # wywołanie bezpośrednio do aktywnej zakładki LogTab.
 
-    def cmd_reload(self) -> Any:
-        return self._delegate_to_tab("cmd_reload")
+    def cmd_reload(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_reload()
 
-    def cmd_refresh(self) -> Any:
-        return self._delegate_to_tab("cmd_refresh")
+    def cmd_refresh(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_refresh()
 
-    def cmd_find_dialog(self) -> Any:
-        return self._delegate_to_tab("cmd_find_dialog")
+    def cmd_find_dialog(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_find_dialog()
 
-    def cmd_find_next(self) -> Any:
-        return self._delegate_to_tab("cmd_find_next")
+    def cmd_find_next(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_find_next()
 
-    def cmd_find_prev(self) -> Any:
-        return self._delegate_to_tab("cmd_find_prev")
+    def cmd_find_prev(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_find_prev()
 
-    def cmd_clear_search(self) -> Any:
-        return self._delegate_to_tab("cmd_clear_search")
+    def cmd_clear_search(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_clear_search()
 
-    def cmd_filter_dialog(self) -> Any:
-        return self._delegate_to_tab("cmd_filter_dialog")
+    def cmd_filter_dialog(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_filter_dialog()
 
-    def cmd_apply_filter(self) -> Any:
-        return self._delegate_to_tab("cmd_apply_filter")
+    def cmd_apply_filter(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_apply_filter()
 
-    def cmd_clear_filter(self, silent: bool = False) -> Any:
-        return self._delegate_to_tab("cmd_clear_filter", silent)
+    def cmd_clear_filter(self, silent: bool = False) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_clear_filter(silent)
 
-    def cmd_goto(self) -> Any:
-        return self._delegate_to_tab("cmd_goto")
+    def cmd_goto(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_goto()
 
-    def cmd_goto_start(self) -> Any:
-        return self._delegate_to_tab("cmd_goto_start")
+    def cmd_goto_start(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_goto_start()
 
-    def cmd_goto_end(self) -> Any:
-        return self._delegate_to_tab("cmd_goto_end")
+    def cmd_goto_end(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_goto_end()
 
-    def cmd_edit_line(self) -> Any:
-        return self._delegate_to_tab("cmd_edit_line")
+    def cmd_edit_line(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_edit_line()
 
-    def cmd_format_selection(self) -> Any:
-        return self._delegate_to_tab("cmd_format_selection")
+    def cmd_format_selection(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_format_selection()
 
-    def cmd_save_edits(self) -> Any:
-        return self._delegate_to_tab("cmd_save_edits")
+    def cmd_save_edits(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_save_edits()
 
-    def cmd_save_as(self) -> Any:
-        return self._delegate_to_tab("cmd_save_as")
+    def cmd_save_as(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_save_as()
 
-    def cmd_export(self) -> Any:
-        return self._delegate_to_tab("cmd_export")
+    def cmd_export(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_export()
 
-    def cmd_clear_edits(self) -> Any:
-        return self._delegate_to_tab("cmd_clear_edits")
+    def cmd_clear_edits(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_clear_edits()
 
-    def cmd_toggle_bookmark(self) -> Any:
-        return self._delegate_to_tab("cmd_toggle_bookmark")
+    def cmd_toggle_bookmark(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_toggle_bookmark()
 
-    def cmd_next_bookmark(self) -> Any:
-        return self._delegate_to_tab("cmd_next_bookmark")
+    def cmd_next_bookmark(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_next_bookmark()
 
-    def cmd_prev_bookmark(self) -> Any:
-        return self._delegate_to_tab("cmd_prev_bookmark")
+    def cmd_prev_bookmark(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_prev_bookmark()
 
-    def cmd_clear_bookmarks(self) -> Any:
-        return self._delegate_to_tab("cmd_clear_bookmarks")
+    def cmd_clear_bookmarks(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_clear_bookmarks()
 
-    def cmd_toggle_follow(self) -> Any:
-        return self._delegate_to_tab("cmd_toggle_follow")
+    def cmd_toggle_follow(self) -> None:
+        if (tab := self.current_tab()) is not None:
+            tab.cmd_toggle_follow()
 
-    def cmd_set_encoding(self, encoding: str) -> Any:
-        return self._delegate_to_tab("cmd_set_encoding", encoding)
+    def cmd_set_encoding(self, encoding: str) -> None:
+        """Zmienia globalne kodowanie znaków i reindeksuje wszystkie otwarte karty."""
+        if encoding == self.encoding:
+            return
+        self.encoding = encoding
+        self.config.set("encoding", encoding)
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, LogTab) and tab.file_path and tab.indexer:
+                saved_line = tab.current_file_line()
+                tab.file_controller.stop_background_threads()
+                tab.start_reindex(saved_line)
 
     def cmd_next_tab(self) -> None:
         if self.tabs.count() > 1:
@@ -1300,24 +1301,14 @@ class LogViewerWindow(QMainWindow):
                 if font_changed:
                     t.apply_font_to_text()
                 if t.file_path and t.indexer:
+                    saved_line = t.current_file_line()
                     if t.indexer.index_interval_bytes != ii:
                         try:
-                            cursor = t.text.textCursor()
-                            saved_line = t.line_map[cursor.blockNumber()] if t.line_map else 0
-                        except (IndexError, TypeError, AttributeError):
-                            saved_line = 0
-                        try:
                             t.indexer.close()
-                            pass
                         except OSError:
                             pass
                         t.start_reindex(saved_line)
                     else:
-                        try:
-                            cursor = t.text.textCursor()
-                            saved_line = t.line_map[cursor.blockNumber()] if t.line_map else 0
-                        except (IndexError, TypeError, AttributeError):
-                            saved_line = 0
                         t.load_window(at_line=saved_line)
             QMessageBox.information(self, self.t("app_title"), self.t("msg_settings_applied"))
 
@@ -1338,17 +1329,13 @@ class LogViewerWindow(QMainWindow):
             if local:
                 paths.append(local)
         if paths:
-            self._on_files_dropped(paths)
+            self.on_files_dropped(paths)
             event.acceptProposedAction()
         else:
             event.ignore()
 
-    def on_files_dropped(self, paths: list[str]) -> None:
-        """DnD otwiera każdy plik w nowej zakładce sekwencyjnie."""
-        self._on_files_dropped(paths)
-
     @Slot(list)
-    def _on_files_dropped(self, paths: list[str]) -> None:
+    def on_files_dropped(self, paths: list[str]) -> None:
         """DnD otwiera każdy plik w nowej zakładce sekwencyjnie."""
         existing = [p for p in paths if Path(p).is_file()]
         if not existing:
@@ -1394,8 +1381,7 @@ class LogViewerWindow(QMainWindow):
         self._dnd_current_tab = self.open_file_in_tab(path)
         if self._dnd_current_tab:
             # Upewniamy się, że nie wyświetli się wewnętrzny dialog ładowania pojedynczego pliku z tab_file_controller
-            # Zauważ że QProgressDialog jest inicjalizowany w _index_progress w LogTab
-            if getattr(self._dnd_current_tab, "_index_progress", None) is not None:
+            if self._dnd_current_tab.index_progress is not None:
                 self._dnd_current_tab.close_index_progress()
 
             self._dnd_current_tab.file_loaded.connect(self._on_dnd_file_loaded, Qt.ConnectionType.QueuedConnection)

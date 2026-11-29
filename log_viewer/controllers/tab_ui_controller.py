@@ -5,10 +5,10 @@ from typing import TYPE_CHECKING
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QObject, QPoint, Qt
-from PySide6.QtGui import QFont, QFontDatabase, QKeySequence
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence
 
 from log_viewer.bitset import bisect_left_custom
-from log_viewer.helpers import THEME_DARK
+from log_viewer.helpers import THEME_DARK, fmt_size
 from log_viewer.widgets import SearchResultsModel, install_shift_wheel_scroll, sync_inactive_palette
 
 if TYPE_CHECKING:
@@ -21,9 +21,6 @@ class UIController(QObject):
         self.tab: LogTab = tab
         self._return_key_filter: QtCore.QObject | None = None
         self._shift_wheel_filters: list[QtCore.QObject] = []
-
-    def setup_ui_elements(self) -> None:
-        self._setup_ui_elements()
 
     @staticmethod
     def _bind_side_tree_actions(
@@ -38,7 +35,7 @@ class UIController(QObject):
             shortcut = QtGui.QShortcut(key, tree)
             shortcut.activated.connect(on_delete)
 
-    def _setup_ui_elements(self) -> None:
+    def setup_ui_elements(self) -> None:
         tab = self.tab
         ui = tab.ui
         (
@@ -89,28 +86,29 @@ class UIController(QObject):
         )
 
         self.tab.text.files_dropped.connect(self.tab.main_window.on_files_dropped)
-        self.tab.text.verticalScrollBar().valueChanged.connect(self.tab.on_scroll_changed)
+        self.tab.text.verticalScrollBar().valueChanged.connect(self.tab.viewport_controller.on_scroll_changed)
         # Podłączamy detekcję user_scrolled aby wyłączyć follow
-        self.tab.text.user_scrolled.connect(self.tab.on_user_scrolled)
+        self.tab.text.user_scrolled.connect(self.tab.viewport_controller.on_user_scrolled)
         # Musimy również wyłączyć follow, jeśli użytkownik kliknie bezpośrednio na scrollbar
-        self.tab.text.verticalScrollBar().sliderPressed.connect(self.tab.on_user_scrolled)
+        self.tab.text.verticalScrollBar().sliderPressed.connect(self.tab.viewport_controller.on_user_scrolled)
 
         # Debouncing dla ładowania krawędzi (przeciwdziała "zamrażaniu" aplikacji przy intensywnym przewijaniu)
         self.tab.edge_load_timer.setSingleShot(True)
         self.tab.edge_load_timer.setInterval(150)
-        self.tab.edge_load_timer.timeout.connect(self.tab.do_check_edges)
+        self.tab.edge_load_timer.timeout.connect(self.tab.viewport_controller.do_check_edges)
         self.tab.search_extra_sel = None
-        self.tab.text.cursorPositionChanged.connect(self.tab.update_current_line_highlight)
+        self.tab.text.cursorPositionChanged.connect(self.tab.viewport_controller.update_current_line_highlight)
 
-        self.tab.search_model = SearchResultsModel()
-        self.tab.search_results_view.setModel(self.tab.search_model)
+        search_model = SearchResultsModel()
+        self.tab.search_model = search_model
+        self.tab.search_results_view.setModel(search_model)
         self.tab.search_results_view.setLayoutMode(QtWidgets.QListView.LayoutMode.Batched)
         self.tab.search_results_view.setBatchSize(100)
         mono_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         mono_font.setPointSize(9)
 
         self.tab.search_results_view.setFont(mono_font)
-        self.tab.search_results_view.activated.connect(self.tab.on_search_result_clicked)
+        self.tab.search_results_view.activated.connect(self.tab.search_controller.on_search_result_clicked)
 
         class ReturnKeyFilter(QtCore.QObject):
             def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
@@ -135,7 +133,7 @@ class UIController(QObject):
         self.tab.search_results_view.installEventFilter(return_key_filter)
 
         # Poprawka: nawigacja klawiszem enter i double-click
-        self.tab.search_results_view.doubleClicked.connect(self.tab.on_search_result_clicked)
+        self.tab.search_results_view.doubleClicked.connect(self.tab.search_controller.on_search_result_clicked)
 
         self._shift_wheel_filters = [
             install_shift_wheel_scroll(self.tab.search_results_view),
@@ -143,7 +141,7 @@ class UIController(QObject):
             install_shift_wheel_scroll(self.tab.ed_tree),
         ]
 
-        self.tab.minimap.position_clicked.connect(self.tab.on_minimap_click)
+        self.tab.minimap.position_clicked.connect(self.tab.viewport_controller.on_minimap_click)
         self.tab.pct_label.setStyleSheet(f"color: {THEME_DARK['fg_dim']}; font-size: 10px; padding: 4px;")
         if hasattr(self.tab.ui, "sep"):
             self.tab.ui.sep.setStyleSheet(f"background-color: {THEME_DARK['border']};")
@@ -158,9 +156,6 @@ class UIController(QObject):
         self.tab.search_results_label.setText(self.tab.t("lbl_search_results_empty"))
 
     def apply_font_to_text(self) -> None:
-        self._apply_font_to_text()
-
-    def _apply_font_to_text(self) -> None:
         family = self.tab.font_family
         if family:
             font = QFont(family, self.tab.font_size)
@@ -173,12 +168,58 @@ class UIController(QObject):
             self.tab.text.line_number_area.update_width()
             self.tab.text.line_number_area.update()
 
-    def apply_theme(self) -> None:
-        self._apply_theme()
+    def set_font_size(self, size: int) -> None:
+        """Ustawia rozmiar czcionki widoku tekstu i aktualizuje margines numerów linii."""
+        self.tab.font_size = size
+        f = self.tab.text.font()
+        f.setPointSize(size)
+        self.tab.text.setFont(f)
+        self.tab.text.update_line_number_area_width(self.tab.line_count)
 
-    def _apply_theme(self) -> None:
-        """Aktualizuje kolory per-tab po zmianie motywu."""
+    def zoom_in(self) -> None:
+        """Powiększa czcionkę w widoku tekstu."""
+        self.set_font_size(min(32, self.tab.font_size + 1))
+
+    def zoom_out(self) -> None:
+        """Pomniejsza czcionkę w widoku tekstu."""
+        self.set_font_size(max(6, self.tab.font_size - 1))
+
+    def zoom_reset(self) -> None:
+        """Przywraca domyślny rozmiar czcionki widoku tekstu."""
+        self.set_font_size(10)
+
+    def refresh_status(self) -> None:
+        """Odświeża komunikat paska stanu dla bieżącej karty."""
+        if not self.tab.indexer:
+            self.tab.set_status(self.tab.t("st_ready"))
+            return
+        if self.tab.filter_active:
+            hits = len(self.tab.filter_results) if self.tab.filter_results is not None else 0
+            left = self.tab.fmt("st_filtered", hits=hits, total=self.tab.indexer.line_count)
+        else:
+            left = self.tab.fmt("st_done", total=self.tab.indexer.line_count, size=fmt_size(self.tab.indexer.size))
+        if self.tab.edit_buffer is not None and len(self.tab.edit_buffer) > 0:
+            left += "   |   " + self.tab.t("st_edits").format(n=len(self.tab.edit_buffer))
+        self.tab.set_status(left)
+
+    def apply_theme(self) -> None:
+        """Odświeża cache QColor i aktualizuje kolory per-tab po zmianie motywu."""
         t = self.tab.theme
+        self.tab.theme_colors = {
+            "truncated": QColor(t.get("truncated", "#6a6a6a")),
+            "error": QColor(t.get("error", "#f44747")),
+            "warn": QColor(t.get("warn", "#cca700")),
+            "info": QColor(t.get("info", "#569cd6")),
+            "debug": QColor(t.get("debug", "#c586c0")),
+            "highlight": QColor(t.get("highlight", "#fff176")),
+            "context": QColor(t.get("context", "#3a3d3a")),
+            "bookmark": QColor(t.get("bookmark", "#6a9955")),
+            "edited": QColor(t.get("edited", "#ce9178")),
+            "current_line": QColor(t.get("current_line", "#2a2d2e")),
+            "search_active": QColor(t.get("search_active", "#ff8c00")),
+            "search_match_active": QColor(t.get("search_match_active", "#fff176")),
+            "black": QColor("#000000"),
+        }
         if hasattr(self.tab.text, "line_number_area"):
             self.tab.text.line_number_area.setStyleSheet(f"background-color: {t['bg_main']};")
         if hasattr(self.tab, "minimap"):
@@ -196,18 +237,8 @@ class UIController(QObject):
         # Po reload przebuduj podświetlenie bieżącej linii nowym kolorem.
         self.tab.update_current_line_highlight()
 
-    def _update_text_colors(self) -> None:
-        self.update_text_colors()
-
     def update_minimap(self) -> None:
-        """Publiczny interfejs do aktualizacji minimapy."""
-        self._update_minimap()
-
-    def update_minimap_viewport(self) -> None:
-        """Publiczny interfejs do aktualizacji wskaźnika pozycji viewportu na minimapie."""
-        self._update_minimap_viewport()
-
-    def _update_minimap(self) -> None:
+        """Aktualizuje dane minimapy oraz jej wskaźnik pozycji viewportu."""
         if not self.tab.indexer or self.tab.indexer.line_count == 0:
             return
 
@@ -225,7 +256,8 @@ class UIController(QObject):
 
         self.update_minimap_viewport()
 
-    def _update_minimap_viewport(self) -> None:
+    def update_minimap_viewport(self) -> None:
+        """Aktualizuje wskaźnik pozycji viewportu na minimapie."""
         if not self.tab.indexer or self.tab.indexer.line_count == 0 or not self.tab.line_map:
             return
         try:

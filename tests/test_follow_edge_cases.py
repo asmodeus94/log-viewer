@@ -32,8 +32,8 @@ def _setup_tab_with_manual_indexer(window: LogViewerWindow, file_path: str) -> t
     indexer = LineIndexer(file_path, progress_cb=None, encoding="utf-8", index_interval_bytes=1024)
     tab.indexer = indexer
     tab.file_path = file_path
-    tab._last_file_size = indexer.size
-    tab._load_window(at_line=0)
+    tab.last_file_size = indexer.size
+    tab.load_window(at_line=0)
     return tab, indexer
 
 
@@ -42,7 +42,7 @@ def _append_and_trigger_follow(tab: LogTab, indexer: LineIndexer, file_path: str
     with open(file_path, "ab") as f:
         f.write(payload)
     new_lines_count = indexer.update_from(os.stat(file_path).st_size)
-    tab.file_controller._on_follow_new_lines(new_line_count=new_lines_count, mtime_str="now", ctime_str="now")
+    tab.file_controller.on_follow_new_lines(new_line_count=new_lines_count, mtime_str="now", ctime_str="now")
     return new_lines_count
 
 
@@ -130,8 +130,7 @@ def test_incremental_follow_with_filter_edge_cases(tmp_path):
             # Czekamy na przetworzenie zdarzeń drugiego workera w event loopie
             _pump_events(iterations=50, sleep_sec=0.01)
 
-            # noinspection PyProtectedMember
-            assert getattr(tab, "_inc_pending_lines", 0) == 0
+            assert getattr(tab, "inc_pending_lines", 0) == 0
             filter_res_2 = tab.filter_results
             assert filter_res_2 is not None
             assert len(filter_res_2) == 11
@@ -207,10 +206,8 @@ def test_follow_incremental_context_and_highlighting(tmp_path):
             sels = tab.text.extraSelections()
             assert len(sels) >= 4, "Wszystkie 4 linie (trafienie + 3 linie kontekstu) powinny mieć ExtraSelections"
 
-            # noinspection PyProtectedMember
-            color_highlight = tab._theme_colors.get("highlight", QtGui.QColor("#fff176"))
-            # noinspection PyProtectedMember
-            color_context = tab._theme_colors.get("context", QtGui.QColor("#3a3d3a"))
+            color_highlight = tab.theme_colors.get("highlight", QtGui.QColor("#fff176"))
+            color_context = tab.theme_colors.get("context", QtGui.QColor("#3a3d3a"))
 
             hit_sels = [s for s in sels if s.format.background().color() == color_highlight]
             context_sels = [s for s in sels if s.format.background().color() == color_context]
@@ -277,7 +274,7 @@ def test_follow_rotation_resets_search_and_reapplies_filter(tmp_path):
             )
             tf_path.write_bytes(rotated_payload)
             new_idx = LineIndexer(file_path, encoding="utf-8", index_interval_bytes=1024)
-            tab.file_controller._on_follow_reindex(new_idx, len(rotated_payload), 0)
+            tab.file_controller.on_follow_reindex(new_idx, len(rotated_payload), 0)
             _pump_events(iterations=50, sleep_sec=0.01)
 
             assert len(tab.search_results_all) == 0
@@ -291,7 +288,7 @@ def test_follow_rotation_resets_search_and_reapplies_filter(tmp_path):
             # Druga rotacja — tym razem 0 trafień; brak modalnego okienka QMessageBox, filtr nadal aktywny
             tf_path.write_bytes(b"Line 0 - INFO only\nLine 1 - INFO only\n")
             empty_match_idx = LineIndexer(file_path, encoding="utf-8", index_interval_bytes=1024)
-            tab.file_controller._on_follow_reindex(empty_match_idx, tf_path.stat().st_size, 0)
+            tab.file_controller.on_follow_reindex(empty_match_idx, tf_path.stat().st_size, 0)
             _pump_events(iterations=50, sleep_sec=0.01)
 
             assert tab.filter_active is True
@@ -335,7 +332,7 @@ def test_reindex_after_save_resets_search_and_reapplies_filter(tmp_path):
             # Nadpisz plik tak, aby linia 0 przestała pasować do filtra, a linia 1 zaczęła
             tf_path.write_bytes(b"Line 0 - INFO fixed\nLine 1 - ERROR new\nLine 2 - ERROR c\n")
             new_idx = LineIndexer(file_path, encoding="utf-8", index_interval_bytes=1024)
-            tab.file_controller._on_reindex_after_save(new_idx, 1)
+            tab.file_controller.on_reindex_after_save(new_idx, 1)
             _pump_events(iterations=50, sleep_sec=0.01)
 
             assert len(tab.search_results_all) == 0

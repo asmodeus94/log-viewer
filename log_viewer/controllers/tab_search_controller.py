@@ -3,20 +3,24 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QObject, QThread, QTimer, Slot
+from PySide6 import QtWidgets
+from PySide6.QtCore import QModelIndex, QObject, QThread, QTimer, Slot
 from PySide6.QtWidgets import QMessageBox
 
 from log_viewer.bitset import Bitset
 from log_viewer.filter_engine import FilterEngine
 from log_viewer.workers import FilterWorker
 
+if TYPE_CHECKING:
+    from log_viewer.log_tab import LogTab
+
 
 class SearchController(QObject):
-    def __init__(self, tab: Any) -> None:
+    def __init__(self, tab: LogTab) -> None:
         super().__init__(tab)
-        self.tab = tab
+        self.tab: LogTab = tab
         self._search_start_from_end = False
         self._last_search_model_update: float = 0.0
         self._search_hits_count: int = 0
@@ -37,7 +41,7 @@ class SearchController(QObject):
         )
         return pattern, use_regex, case, negate, search_in_filter
 
-    def _compile_search(self) -> str | None:
+    def compile_search(self) -> str | None:
         pattern, use_regex, case, negate, search_in_filter = self._get_search_options()
         if not pattern:
             return None
@@ -60,7 +64,7 @@ class SearchController(QObject):
         self.tab.last_search_in_filter = search_in_filter
         return pattern
 
-    def _search_pattern_changed(self) -> bool:
+    def search_pattern_changed(self) -> bool:
         pattern, use_regex, case, negate, search_in_filter = self._get_search_options()
         return (
             pattern != self.tab.search_pattern
@@ -70,7 +74,7 @@ class SearchController(QObject):
             or search_in_filter != getattr(self.tab, "last_search_in_filter", False)
         )
 
-    def _cancel_active_search(self) -> None:
+    def cancel_active_search(self) -> None:
         """Anuluje działający silnik wyszukiwania oraz czyści i zamyka wątek w tle."""
         if self.tab.search_engine and self.tab.search_engine.is_running():
             self.tab.search_engine.cancel()
@@ -84,25 +88,25 @@ class SearchController(QObject):
         self.tab.search_thread = None
         self.tab.search_worker = None
 
-    def _start_background_search(self, start_from_end: bool = False) -> None:
+    def start_background_search(self, start_from_end: bool = False) -> None:
         self._search_start_from_end = start_from_end
         file_path = self.tab.file_path
         indexer = self.tab.indexer
         if not indexer or not file_path:
             return
-        pattern = self._compile_search()
+        pattern = self.compile_search()
         if pattern is None:
             return
 
         # Anuluj poprzednie wyszukiwanie
-        self._cancel_active_search()
+        self.cancel_active_search()
 
         self.tab.search_engine = FilterEngine(file_path, indexer)
 
-        self.tab.search_results = []
         self._search_hits_count = 0
-        total = self.tab.indexer.line_count if self.tab.indexer else 0
+        total = indexer.line_count
         self.tab.search_results_all = Bitset(total)
+        self.tab.search_results = self.tab.search_results_all
         self.tab.search_result_index = -1
         if self.tab.search_model:
             self.tab.search_model.clear()
@@ -123,12 +127,12 @@ class SearchController(QObject):
         self.tab.start_filter_worker_thread(
             self.tab.search_thread,
             self.tab.search_worker,
-            self._on_search_progress,
-            self._on_search_finished,
+            self.on_search_progress,
+            self.on_search_finished,
         )
 
     @Slot(float, int, str, object)
-    def _on_search_progress(
+    def on_search_progress(
         self,
         pct: float,
         hits: int,
@@ -143,14 +147,7 @@ class SearchController(QObject):
             partial_results is not None and isinstance(partial_results, (Sequence, Bitset)) and len(partial_results) > 0
         )
         if has_results and self.tab.search_model:
-            if not isinstance(getattr(self.tab, "search_results_all", None), Bitset):
-                total = self.tab.indexer.line_count if self.tab.indexer else 0
-                self.tab.search_results_all = Bitset(total)
-            elif (
-                self.tab.indexer is not None
-                and self.tab.search_results_all is not None
-                and self.tab.indexer.line_count > self.tab.search_results_all.size
-            ):
+            if self.tab.indexer is not None and self.tab.indexer.line_count > self.tab.search_results_all.size:
                 self.tab.search_results_all.expand_size(self.tab.indexer.line_count)
 
             # Wyniki cząstkowe są już zamaskowane przez FilterWorker w tle (Optymalizacja 3.1)
@@ -165,8 +162,8 @@ class SearchController(QObject):
                 self.tab.search_results_all.update_indices(partial_results)
                 self._search_hits_count += len(partial_results)
 
-            if self.tab.search_results_all is not None:
-                self.tab.search_results_all.set_cached_total_count(self._search_hits_count)
+            self.tab.search_results_all.set_cached_total_count(self._search_hits_count)
+            self.tab.search_results = self.tab.search_results_all
 
             now = time.time()
             # Throttle model updates to max 2 times per second to prevent GUI freeze on huge results
@@ -179,7 +176,7 @@ class SearchController(QObject):
         self.tab.search_results_label.setText(f"{self.tab.t('lbl_search_results_searching')} ({current_hits:,})")
 
     @Slot(object, object, object, object, object, object)
-    def _on_search_finished(
+    def on_search_finished(
         self,
         _results_data: Any,
         _context_lines: Any,
@@ -222,17 +219,47 @@ class SearchController(QObject):
         # Skocz do odpowiedniego wyniku — odroczone przez QTimer.singleShot
         if getattr(self, "_search_start_from_end", False):
             self.tab.search_result_index = total_hits - 1
-            QTimer.singleShot(0, lambda: self.tab.navigate_to_search_result(total_hits - 1))
+            QTimer.singleShot(0, lambda: self.navigate_to_search_result(total_hits - 1))
         else:
             self.tab.search_result_index = 0
-            QTimer.singleShot(0, lambda: self.tab.navigate_to_search_result(0))
+            QTimer.singleShot(0, lambda: self.navigate_to_search_result(0))
 
-        self.tab.update_search_results_label()
+        self.update_search_results_label()
+
+    def navigate_to_search_result(self, index: int) -> None:
+        """Przechodzi do wyniku wyszukiwania o podanym indeksie i podświetla go w widoku."""
+        if not self.tab.search_results_all or index < 0 or index >= len(self.tab.search_results_all):
+            return
+        self.tab.cancel_follow_if_active()
+        self.tab.search_result_index = index
+        line_no: int = self.tab.search_results_all[index]
+
+        # Używamy ujednoliconego goto, co od razu poprawia błędy nawigacji
+        self.tab.goto_file_line(line_no)
+
+        if self.tab.line_map is not None:
+            for i, fl in enumerate(self.tab.line_map):
+                if fl == line_no:
+                    self.tab.viewport_controller.highlight_and_scroll(i)
+                    break
+        if self.tab.search_model is not None and index < len(self.tab.search_results):
+            if hasattr(self.tab.search_model, "ensure_visible"):
+                self.tab.search_model.ensure_visible(index)
+            model_index = self.tab.search_model.index(index, 0)
+            self.tab.search_results_view.setCurrentIndex(model_index)
+            self.tab.search_results_view.scrollTo(model_index, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.update_search_results_label()
+
+    @Slot(QModelIndex)
+    def on_search_result_clicked(self, index: QModelIndex) -> None:
+        """Obsługuje kliknięcie lub zatwierdzenie elementu na liście wyników wyszukiwania."""
+        if not index.isValid():
+            return
+        row = index.row()
+        if 0 <= row < len(self.tab.search_results_all):
+            self.navigate_to_search_result(row)
 
     def update_search_results_label(self) -> None:
-        self._update_search_results_label()
-
-    def _update_search_results_label(self) -> None:
         total = len(self.tab.search_results_all)
         if total == 0:
             self.tab.search_results_label.setText(self.tab.t("lbl_search_results_empty"))
@@ -245,35 +272,35 @@ class SearchController(QObject):
     def cmd_find_next(self) -> None:
         if not self.tab.indexer:
             return
-        if self._search_pattern_changed() or not self.tab.search_results_all:
-            self._start_background_search(start_from_end=False)
+        if self.search_pattern_changed() or not self.tab.search_results_all:
+            self.start_background_search(start_from_end=False)
             return
         if self.tab.search_result_index < len(self.tab.search_results_all) - 1:
-            self.tab.navigate_to_search_result(self.tab.search_result_index + 1)
+            self.navigate_to_search_result(self.tab.search_result_index + 1)
         else:
-            self.tab.navigate_to_search_result(0)
+            self.navigate_to_search_result(0)
 
     def cmd_find_prev(self) -> None:
         if not self.tab.indexer:
             return
-        if self._search_pattern_changed() or not self.tab.search_results_all:
-            self._start_background_search(start_from_end=True)
+        if self.search_pattern_changed() or not self.tab.search_results_all:
+            self.start_background_search(start_from_end=True)
             return
         if self.tab.search_result_index > 0:
-            self.tab.navigate_to_search_result(self.tab.search_result_index - 1)
+            self.navigate_to_search_result(self.tab.search_result_index - 1)
         else:
-            self.tab.navigate_to_search_result(len(self.tab.search_results_all) - 1)
+            self.navigate_to_search_result(len(self.tab.search_results_all) - 1)
 
     def reset_search_results(self, clear_pattern: bool = False) -> None:
         """Czyści bieżące wyniki wyszukiwania i model wyników; opcjonalnie także wzorzec."""
-        self._cancel_active_search()
+        self.cancel_active_search()
         self.tab.search_engine = None
         if clear_pattern:
             self.tab.search_pattern = ""
             self.tab.search_compiled = None
-        self.tab.search_results = []
         total = self.tab.indexer.line_count if self.tab.indexer else 0
         self.tab.search_results_all = Bitset(total)
+        self.tab.search_results = self.tab.search_results_all
         self.tab.search_result_index = -1
         self.tab.search_extra_sel = None
         self.tab.search_match_extra_sels = []
@@ -293,11 +320,3 @@ class SearchController(QObject):
         self.reset_search_results(clear_pattern=True)
         self.tab.update_current_line_highlight()
         self.tab.refresh_status()
-
-    # Publiczne aliasy metod kontrolera
-    compile_search = _compile_search
-    search_pattern_changed = _search_pattern_changed
-    start_background_search = _start_background_search
-    cancel_active_search = _cancel_active_search
-    on_search_progress = _on_search_progress
-    on_search_finished = _on_search_finished
