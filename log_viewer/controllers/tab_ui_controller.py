@@ -193,9 +193,17 @@ class UIController(QObject):
         if not self.tab.indexer:
             self.tab.set_status(self.tab.t("st_ready"))
             return
+        follow_mtime = getattr(self.tab, "follow_last_mtime_str", "")
+        follow_ctime = getattr(self.tab, "follow_last_ctime_str", "")
+        has_follow_status = bool(self.tab.follow_active and (follow_mtime or follow_ctime))
         if self.tab.filter_active:
             hits = len(self.tab.filter_results) if self.tab.filter_results is not None else 0
             left = self.tab.fmt("st_filtered", hits=hits, total=self.tab.indexer.line_count)
+            if has_follow_status:
+                status_follow = self.tab.t("st_following").format(mtime=follow_mtime, ctime=follow_ctime)
+                left = f"{left} | {status_follow}"
+        elif has_follow_status:
+            left = self.tab.t("st_following").format(mtime=follow_mtime, ctime=follow_ctime)
         else:
             left = self.tab.fmt("st_done", total=self.tab.indexer.line_count, size=fmt_size(self.tab.indexer.size))
         if self.tab.edit_buffer is not None and len(self.tab.edit_buffer) > 0:

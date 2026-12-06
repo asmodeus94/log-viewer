@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
 from log_viewer.bitset import Bitset
-from log_viewer.helpers import ASYNC_UPDATE_THRESHOLD_BYTES, SINGLE_BYTE_LF_ENCODINGS, fmt_size
+from log_viewer.helpers import ASYNC_UPDATE_THRESHOLD_BYTES, FOLLOW_POLL_MS, SINGLE_BYTE_LF_ENCODINGS, fmt_size
 from log_viewer.indexer import LineIndexer
 from log_viewer.workers import IncrementalIndexWorker, IndexerWorker
 
@@ -104,6 +104,8 @@ class FileController(QObject):
         self.tab.save_worker = self.tab.save_as_worker = self.tab.export_worker = None
         self.tab.inc_filter_worker = self.tab.inc_index_worker = None
         self.tab.inc_index_expected_indexer = None
+        self.tab.inc_index_is_follow_poll = False
+        self.tab.inc_filter_dirty_from = None
 
         self.tab.indexer_thread = self.tab.filter_thread = self.tab.search_thread = None
         self.tab.save_thread = self.tab.save_as_thread = self.tab.export_thread = None
@@ -426,6 +428,23 @@ class FileController(QObject):
         self.tab.pending_reload_filter = has_filter
         self.open_file(file_path, self.tab.assigned_title, preserve_state=True)
 
+    def _set_follow_status(self, mtime_str: str, ctime_str: str) -> None:
+        """Aktualizuje zapamiętane znaczniki czasu Follow i wyświetla spójny komunikat w pasku stanu."""
+        if mtime_str:
+            self.tab.follow_last_mtime_str = mtime_str
+        if ctime_str:
+            self.tab.follow_last_ctime_str = ctime_str
+        eff_mtime = mtime_str or self.tab.follow_last_mtime_str or "?"
+        eff_ctime = ctime_str or self.tab.follow_last_ctime_str or time.strftime("%H:%M:%S")
+        status_follow = self.tab.t("st_following").format(mtime=eff_mtime, ctime=eff_ctime)
+        if self.tab.filter_active and self.tab.filter_results is not None:
+            indexer = self.tab.indexer
+            total_lines = indexer.line_count if indexer else 0
+            status_filter = self.tab.fmt("st_filtered", hits=len(self.tab.filter_results), total=total_lines)
+            self.tab.set_status(f"{status_filter} | {status_follow}")
+        else:
+            self.tab.set_status(status_follow)
+
     def _is_inc_index_running(self) -> bool:
         """Bezpiecznie sprawdza, czy wątek przyrostowego indeksowania aktualnie pracuje."""
         thread = self.tab.inc_index_thread
@@ -436,17 +455,25 @@ class FileController(QObject):
         except (RuntimeError, AttributeError):
             return False
 
-    def _start_incremental_index(self, indexer: LineIndexer, target_size: int, mtime_str: str, ctime_str: str) -> None:
-        """Uruchamia przyrostowe indeksowanie dużego przyrostu w osobnym wątku roboczym."""
+    def _launch_inc_index_worker(
+        self,
+        indexer: LineIndexer,
+        inc_worker: IncrementalIndexWorker,
+        *,
+        mtime_str: str,
+        ctime_str: str,
+        is_follow_poll: bool,
+    ) -> None:
+        """Uruchamia przekazany IncrementalIndexWorker w osobnym wątku roboczym ze ścisłą blokadą single-flight."""
         if self._is_inc_index_running():
             return
 
         self.tab.inc_index_mtime_str = mtime_str
         self.tab.inc_index_ctime_str = ctime_str
         self.tab.inc_index_expected_indexer = indexer
+        self.tab.inc_index_is_follow_poll = is_follow_poll
 
         inc_thread = QThread()
-        inc_worker = IncrementalIndexWorker(indexer, target_size)
         self.tab.inc_index_thread = inc_thread
         self.tab.inc_index_worker = inc_worker
 
@@ -454,7 +481,7 @@ class FileController(QObject):
         inc_thread.started.connect(inc_worker.run)
         self.tab.register_thread_worker(inc_thread, inc_worker)
 
-        inc_worker.finished.connect(self.on_inc_index_finished, Qt.ConnectionType.QueuedConnection)
+        inc_worker.poll_finished.connect(self.on_inc_poll_finished, Qt.ConnectionType.QueuedConnection)
         inc_worker.error.connect(self.on_inc_index_error, Qt.ConnectionType.QueuedConnection)
         inc_worker.finished.connect(inc_thread.quit, Qt.ConnectionType.QueuedConnection)
         inc_worker.error.connect(inc_thread.quit, Qt.ConnectionType.QueuedConnection)
@@ -463,33 +490,114 @@ class FileController(QObject):
         inc_thread.finished.connect(inc_thread.deleteLater, Qt.ConnectionType.QueuedConnection)
         inc_thread.start()
 
-    @Slot(int, int)
-    def on_inc_index_finished(self, new_lines: int, new_size: int) -> None:
-        """Slot kończący asynchroniczne skanowanie przyrostu pliku."""
+    def _start_incremental_index(self, indexer: LineIndexer, target_size: int, mtime_str: str, ctime_str: str) -> None:
+        """Uruchamia przyrostowe indeksowanie dużego przyrostu w osobnym wątku roboczym."""
+        inc_worker = IncrementalIndexWorker(indexer, target_size)
+        self._launch_inc_index_worker(
+            indexer,
+            inc_worker,
+            mtime_str=mtime_str,
+            ctime_str=ctime_str,
+            is_follow_poll=False,
+        )
+
+    @Slot(object)
+    def on_inc_poll_finished(self, payload: object) -> None:
+        """Slot kończący asynchroniczne sondowanie (Follow) lub skanowanie dużego przyrostu pliku."""
         expected = self.tab.inc_index_expected_indexer
+        is_follow_poll = self.tab.inc_index_is_follow_poll
         self.tab.inc_index_thread = None
         self.tab.inc_index_worker = None
         self.tab.inc_index_expected_indexer = None
+        self.tab.inc_index_is_follow_poll = False
 
-        if self.tab.indexer is None or expected is None or self.tab.indexer is not expected:
+        indexer = self.tab.indexer
+        if indexer is None or expected is None or indexer is not expected:
+            return
+        if not isinstance(payload, tuple) or len(payload) != 8:
             return
 
-        self.tab.last_file_size = max(self.tab.last_file_size, new_size)
-        mtime_str = self.tab.inc_index_mtime_str
-        ctime_str = self.tab.inc_index_ctime_str
-        if new_lines > 0:
-            self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
-        elif self.tab.follow_active:
-            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
-        else:
+        new_lines, bytes_read, tail_modified, indexed_size, observed_size, current_inode, mtime_sec, needs_reindex = (
+            int(payload[0]),
+            int(payload[1]),
+            bool(payload[2]),
+            int(payload[3]),
+            int(payload[4]),
+            int(payload[5]),
+            float(payload[6]),
+            bool(payload[7]),
+        )
+
+        if is_follow_poll and not self.tab.follow_active:
+            if not indexer.is_compressed:
+                self.tab.last_file_size = indexer.size
             self.tab.refresh_status()
+            return
+
+        if needs_reindex:
+            self.tab.follow_idle_polls = 0
+            if self.tab.follow_active:
+                self.tab.follow_reindexing = True
+                self.start_follow_reindex(observed_size, current_inode)
+                QTimer.singleShot(200, self.follow_poll)
+            return
+
+        if is_follow_poll:
+            mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_sec)) if mtime_sec > 0 else "?"
+            ctime_str = time.strftime("%H:%M:%S")
+        else:
+            mtime_str = self.tab.inc_index_mtime_str
+            ctime_str = self.tab.inc_index_ctime_str
+
+        if indexer.is_compressed:
+            self.tab.last_file_size = observed_size if is_follow_poll else indexed_size
+        else:
+            # Zawsze opieraj last_file_size wyłącznie na faktycznie zindeksowanym rozmiarze (nigdy na observed_size z stat)
+            self.tab.last_file_size = indexer.size
+
+        if current_inode != 0 and self.tab.last_file_inode == 0:
+            self.tab.last_file_inode = current_inode
+
+        if bytes_read > 0 or new_lines > 0:
+            self.tab.follow_idle_polls = 0
+            self.on_follow_new_lines(new_lines, mtime_str, ctime_str, tail_modified=tail_modified)
+            next_poll = 200
+        elif not indexer.is_compressed and observed_size > indexer.size:
+            # Metadane systemu sieciowego (NFS/SMB) wyprzedziły spłynięcie stron danych — ponów szybko
+            self.tab.follow_idle_polls = 0
+            if self.tab.follow_active:
+                self._set_follow_status(mtime_str, ctime_str)
+            next_poll = 200
+        else:
+            self.tab.follow_idle_polls += 1
+            if self.tab.follow_active:
+                self._set_follow_status(mtime_str, ctime_str)
+            else:
+                self.tab.refresh_status()
+            next_poll = FOLLOW_POLL_MS
+
+        if is_follow_poll and self.tab.follow_active:
+            QTimer.singleShot(next_poll, self.follow_poll)
+
+    @Slot(int, int)
+    def on_inc_index_finished(self, new_lines: int, new_size: int) -> None:
+        """Slot kompatybilności wstecznej — deleguje do on_inc_poll_finished."""
+        indexer = self.tab.indexer
+        bytes_read = indexer.last_update_bytes_read if indexer is not None else 0
+        tail_modified = indexer.last_update_tail_modified if indexer is not None else False
+        self.on_inc_poll_finished((new_lines, bytes_read, tail_modified, new_size, new_size, 0, 0.0, False))
 
     @Slot(str)
-    def on_inc_index_error(self, _err: str) -> None:
-        """Slot błędu/anulowania asynchronicznego skanowania przyrostu pliku."""
+    def on_inc_index_error(self, err: str) -> None:
+        """Slot błędu/anulowania asynchronicznego sondowania lub skanowania przyrostu pliku."""
+        is_follow_poll = self.tab.inc_index_is_follow_poll
         self.tab.inc_index_thread = None
         self.tab.inc_index_worker = None
         self.tab.inc_index_expected_indexer = None
+        self.tab.inc_index_is_follow_poll = False
+        if is_follow_poll and self.tab.follow_active and err != "cancelled":
+            self.tab.follow_idle_polls += 1
+            QTimer.singleShot(FOLLOW_POLL_MS, self.follow_poll)
 
     def _handle_file_growth(self, indexer: LineIndexer, current_size: int, mtime_str: str, ctime_str: str) -> None:
         """Obsługuje przyrost pliku synchronicznie (fast-path) lub asynchronicznie powyżej progu."""
@@ -502,12 +610,16 @@ class FileController(QObject):
             return
 
         try:
-            new_lines = indexer.update_from(current_size)
-            self.tab.last_file_size = max(self.tab.last_file_size, indexer.size, current_size)
-            if new_lines > 0:
-                self.on_follow_new_lines(new_lines, mtime_str, ctime_str)
+            new_lines, bytes_read, tail_modified = indexer.update_from_detailed(current_size)
+            if bytes_read > 0 and not indexer.is_compressed:
+                indexer.invalidate_file_cache()
+            self.tab.last_file_size = indexer.size
+            if bytes_read > 0 or new_lines > 0:
+                self.on_follow_new_lines(new_lines, mtime_str, ctime_str, tail_modified=tail_modified)
+            elif self.tab.follow_active:
+                self._set_follow_status(mtime_str, ctime_str)
             else:
-                self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+                self.tab.refresh_status()
         except (OSError, RuntimeError, ValueError):
             pass
 
@@ -517,7 +629,7 @@ class FileController(QObject):
         if not file_path or not indexer:
             return
         try:
-            current_stat = Path(file_path).stat()
+            current_stat = indexer.probe_stat(refresh_dir=True)
         except OSError:
             return
         current_size = current_stat.st_size
@@ -529,10 +641,13 @@ class FileController(QObject):
             self.start_follow_reindex(current_size, current_inode)
             return
 
-        if current_size > self.tab.last_file_size:
+        baseline_size = self.tab.last_file_size if indexer.is_compressed else min(self.tab.last_file_size, indexer.size)
+        if not indexer.is_compressed and current_size > indexer.size:
             self._handle_file_growth(indexer, current_size, mtime_str, ctime_str)
-        elif current_size < self.tab.last_file_size:
+        elif current_size < baseline_size:
             self.start_follow_reindex(current_size, current_inode)
+        elif self.tab.follow_active:
+            self._set_follow_status(mtime_str, ctime_str)
         else:
             self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
 
@@ -547,19 +662,32 @@ class FileController(QObject):
         if follow_action is not None:
             follow_action.setChecked(self.tab.follow_active)
         if self.tab.follow_active:
-            self.tab.last_file_size = indexer.size
+            self.tab.follow_idle_polls = 0
             try:
-                self.tab.last_file_inode = Path(file_path).stat().st_ino
+                st = Path(file_path).stat()
+                self.tab.last_file_inode = st.st_ino
+                self.tab.last_file_size = st.st_size if indexer.is_compressed else indexer.size
+                mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
             except OSError:
                 self.tab.last_file_inode = 0
+                self.tab.last_file_size = indexer.size
+                mtime_str = "?"
 
-            if indexer.line_count > 0:
-                last_start = max(0, indexer.line_count - self.tab.window_size_lines)
+            if self.tab.filter_active and self.tab.filter_all_lines is not None:
+                total_visible = len(self.tab.filter_all_lines)
+            else:
+                total_visible = indexer.line_count
+
+            if total_visible > 0:
+                last_start = max(0, total_visible - self.tab.window_size_lines)
                 self.tab.load_window(at_line=last_start)
                 self.tab.text.verticalScrollBar().setValue(self.tab.text.verticalScrollBar().maximum())
 
-            self.follow_poll()
+            self._set_follow_status(mtime_str, time.strftime("%H:%M:%S"))
+            QTimer.singleShot(0, self.follow_poll)
         else:
+            if self.tab.inc_index_is_follow_poll and self.tab.inc_index_worker is not None:
+                self.tab.inc_index_worker.cancel()
             self.tab.refresh_status()
 
     def follow_poll(self) -> None:
@@ -567,37 +695,25 @@ class FileController(QObject):
         indexer = self.tab.indexer
         if not self.tab.follow_active or not file_path or not indexer:
             return
-        if self.tab.follow_reindexing:
-            QTimer.singleShot(200, self.follow_poll)
-            return
-        try:
-            current_stat = Path(file_path).stat()
-        except OSError:
-            QTimer.singleShot(200, self.follow_poll)
-            return
-        current_size = current_stat.st_size
-        current_inode = current_stat.st_ino
-
-        if current_inode != self.tab.last_file_inode and self.tab.last_file_inode != 0:
-            self.tab.follow_reindexing = True
-            self.start_follow_reindex(current_size, current_inode)
+        if self.tab.follow_reindexing or self._is_inc_index_running():
             QTimer.singleShot(200, self.follow_poll)
             return
 
-        mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(current_stat.st_mtime))
-        ctime_str = time.strftime("%H:%M:%S")
-
-        if current_size > self.tab.last_file_size:
-            next_poll = 200
-            self._handle_file_growth(indexer, current_size, mtime_str, ctime_str)
-        elif current_size < self.tab.last_file_size:
-            next_poll = 200
-            self.tab.follow_reindexing = True
-            self.start_follow_reindex(current_size, current_inode)
-        else:
-            next_poll = 1000
-            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
-        QTimer.singleShot(next_poll, self.follow_poll)
+        refresh_dir = self.tab.follow_idle_polls > 0 and (self.tab.follow_idle_polls % 3 == 0)
+        poll_worker = IncrementalIndexWorker(
+            indexer,
+            probe_mode=True,
+            last_inode=self.tab.last_file_inode,
+            last_observed_size=self.tab.last_file_size,
+            refresh_dir=refresh_dir,
+        )
+        self._launch_inc_index_worker(
+            indexer,
+            poll_worker,
+            mtime_str="",
+            ctime_str="",
+            is_follow_poll=True,
+        )
 
     def start_follow_reindex(self, current_size: int, current_inode: int) -> None:
         file_path = self.tab.file_path
@@ -628,15 +744,31 @@ class FileController(QObject):
         """Czyści flagę follow_reindexing po zakończeniu reindex."""
         self.tab.follow_reindexing = False
 
-    def on_follow_new_lines(self, new_line_count: int = 0, mtime_str: str = "", ctime_str: str = "") -> None:
+    def on_follow_new_lines(
+        self,
+        new_line_count: int = 0,
+        mtime_str: str = "",
+        ctime_str: str = "",
+        *,
+        tail_modified: bool = False,
+    ) -> None:
         indexer = self.tab.indexer
         if not indexer or indexer.line_count == 0:
             return
 
+        dirty_span = new_line_count + (1 if tail_modified else 0)
         pending = self.tab.inc_pending_lines + new_line_count
         self.tab.inc_pending_lines = pending
 
-        if pending > 0 or not self.tab.line_map:
+        if dirty_span > 0:
+            dirty_start = max(0, indexer.line_count - dirty_span)
+            existing_dirty = self.tab.inc_filter_dirty_from
+            self.tab.inc_filter_dirty_from = dirty_start if existing_dirty is None else min(existing_dirty, dirty_start)
+
+        has_changes = (
+            dirty_span > 0 or pending > 0 or self.tab.inc_filter_dirty_from is not None or not self.tab.line_map
+        )
+        if has_changes:
             if self.tab.filter_active and self.tab.filter_results is not None:
                 is_running = False
                 thread = self.tab.inc_filter_thread
@@ -648,23 +780,38 @@ class FileController(QObject):
 
                 if is_running:
                     return
+                start_line = (
+                    self.tab.inc_filter_dirty_from
+                    if self.tab.inc_filter_dirty_from is not None
+                    else max(0, indexer.line_count - pending)
+                )
+                effective_count = max(1, indexer.line_count - start_line)
                 self.tab.inc_pending_lines = 0
-                self._start_incremental_filter(pending, mtime_str, ctime_str)
+                self.tab.inc_filter_dirty_from = None
+                self._start_incremental_filter(effective_count, mtime_str, ctime_str, start_line=start_line)
                 return
 
             self.tab.inc_pending_lines = 0
-            self.apply_follow_new_lines(mtime_str, ctime_str)
+            self.tab.inc_filter_dirty_from = None
+            self.apply_follow_new_lines(mtime_str, ctime_str, force_reload=True)
         else:
-            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+            self._set_follow_status(mtime_str, ctime_str)
 
-    def _start_incremental_filter(self, new_line_count: int, mtime_str: str, ctime_str: str) -> None:
+    def _start_incremental_filter(
+        self,
+        new_line_count: int,
+        mtime_str: str,
+        ctime_str: str,
+        *,
+        start_line: int | None = None,
+    ) -> None:
         from log_viewer.workers import IncrementalFilterWorker
 
         indexer = self.tab.indexer
         if not indexer:
             return
         new_total_lines = indexer.line_count
-        start_line = max(0, new_total_lines - new_line_count)
+        resolved_start = max(0, new_total_lines - new_line_count) if start_line is None else max(0, start_line)
 
         self.tab.inc_new_total_lines = new_total_lines
         self.tab.inc_mtime_str = mtime_str
@@ -679,7 +826,7 @@ class FileController(QObject):
         inc_filter_thread = QThread()
         inc_filter_worker = IncrementalFilterWorker(
             indexer,
-            start_line,
+            resolved_start,
             new_total_lines,
             pattern,
             use_regex,
@@ -706,60 +853,102 @@ class FileController(QObject):
         new_total_lines = self.tab.inc_new_total_lines
         mtime_str = self.tab.inc_mtime_str
         ctime_str = self.tab.inc_ctime_str
-        if new_total_lines > 0:
-            filter_results = self.tab.filter_results
-            filter_all_lines = self.tab.filter_all_lines
-            old_total = filter_results.size if isinstance(filter_results, Bitset) else 0
+        if new_total_lines <= 0:
+            return
 
-            if not isinstance(filter_results, Bitset):
-                filter_results = Bitset(new_total_lines)
-                self.tab.filter_results = filter_results
-            if not isinstance(filter_all_lines, Bitset):
-                filter_all_lines = Bitset(new_total_lines)
-                self.tab.filter_all_lines = filter_all_lines
+        filter_results = self.tab.filter_results
+        filter_all_lines = self.tab.filter_all_lines
+        old_total = filter_results.size if isinstance(filter_results, Bitset) else 0
 
-            filter_results.resize(new_total_lines)
+        if not isinstance(filter_results, Bitset):
+            filter_results = Bitset(new_total_lines)
+            self.tab.filter_results = filter_results
+        if not isinstance(filter_all_lines, Bitset):
+            filter_all_lines = Bitset(new_total_lines)
+            self.tab.filter_all_lines = filter_all_lines
 
-            has_new_hits = False
-            inc_res_words: Sequence[int] = ()
-            if isinstance(results_data, (tuple, list)) and len(results_data) > 1:
-                candidate_words = results_data[1]
-                if isinstance(candidate_words, Sequence) and candidate_words and any(candidate_words):
-                    inc_res_words = candidate_words
-                    filter_results.or_words(inc_res_words)
-                    has_new_hits = True
+        filter_results.resize(new_total_lines)
 
-            context_after = self.tab.filter_context_after
-            has_new_filtered_lines = False
+        has_new_hits = False
+        has_tail_payload = False
+        base_word = 0
+        dirty_start_line = old_total
+        inc_res_words: Sequence[int] = ()
 
-            if context_after > 0:
-                old_all_len = len(filter_all_lines)
-                filter_results.expand_context_incremental(filter_all_lines, old_total, context_after)
-                if len(filter_all_lines) > old_all_len or has_new_hits:
-                    has_new_filtered_lines = True
-            else:
-                filter_all_lines.resize(new_total_lines)
-                if has_new_hits and inc_res_words:
-                    filter_all_lines.or_words(inc_res_words)
-                    has_new_filtered_lines = True
+        if isinstance(results_data, (tuple, list)) and len(results_data) > 1:
+            candidate_words = results_data[1]
+            if isinstance(candidate_words, Sequence):
+                inc_res_words = candidate_words
+            if len(results_data) >= 5 and isinstance(results_data[3], int) and isinstance(results_data[4], int):
+                base_word = results_data[3]
+                dirty_start_line = max(0, results_data[4])
+                has_tail_payload = True
 
-            self.apply_follow_new_lines(mtime_str, ctime_str, force_reload=has_new_filtered_lines)
+        had_bits_in_dirty_range = False
+        if has_tail_payload:
+            had_bits_in_dirty_range = filter_results.any_in_range(dirty_start_line, filter_results.size)
+            filter_results.clear_from(dirty_start_line)
+            if inc_res_words and any(inc_res_words):
+                filter_results.merge_chunk_words(base_word, inc_res_words)
+                has_new_hits = True
+        elif inc_res_words and any(inc_res_words):
+            filter_results.or_words(inc_res_words)
+            has_new_hits = True
 
-            # Jeśli w międzyczasie przybyły kolejne linie, uruchom kolejny worker dla oczekujących linii
-            if self.tab.inc_pending_lines > 0 and self.tab.follow_active:
-                pending = self.tab.inc_pending_lines
-                self.tab.inc_pending_lines = 0
-                self._start_incremental_filter(pending, mtime_str, ctime_str)
+        context_after = self.tab.filter_context_after
+        old_all_len = len(filter_all_lines)
+        has_new_filtered_lines = False
+
+        if has_tail_payload:
+            filter_results.expand_context_incremental(filter_all_lines, dirty_start_line, context_after)
+            tail_visible = dirty_start_line < old_total and filter_all_lines.any_in_range(
+                dirty_start_line, filter_all_lines.size
+            )
+            if has_new_hits or had_bits_in_dirty_range or tail_visible or len(filter_all_lines) != old_all_len:
+                has_new_filtered_lines = True
+        elif context_after > 0:
+            filter_results.expand_context_incremental(filter_all_lines, old_total, context_after)
+            if len(filter_all_lines) > old_all_len or has_new_hits:
+                has_new_filtered_lines = True
+        else:
+            filter_all_lines.resize(new_total_lines)
+            if has_new_hits and inc_res_words:
+                filter_all_lines.or_words(inc_res_words)
+                has_new_filtered_lines = True
+
+        self.apply_follow_new_lines(mtime_str, ctime_str, force_reload=has_new_filtered_lines)
+
+        # Jeśli w międzyczasie przybyły kolejne linie, uruchom kolejny worker dla oczekujących linii
+        if self.tab.follow_active and (self.tab.inc_filter_dirty_from is not None or self.tab.inc_pending_lines > 0):
+            indexer = self.tab.indexer
+            total_now = indexer.line_count if indexer is not None else 0
+            start_line = (
+                self.tab.inc_filter_dirty_from
+                if self.tab.inc_filter_dirty_from is not None
+                else max(0, total_now - self.tab.inc_pending_lines)
+            )
+            pending = max(1, total_now - start_line)
+            self.tab.inc_pending_lines = 0
+            self.tab.inc_filter_dirty_from = None
+            self._start_incremental_filter(pending, mtime_str, ctime_str, start_line=start_line)
 
     def apply_follow_new_lines(self, mtime_str: str, ctime_str: str, force_reload: bool = False) -> None:
+        if mtime_str:
+            self.tab.follow_last_mtime_str = mtime_str
+        if ctime_str:
+            self.tab.follow_last_ctime_str = ctime_str
+
+        is_filtered = bool(self.tab.filter_active and self.tab.filter_results is not None)
+        should_reload = force_reload or not is_filtered
+
         # Sprawdź czy ta zakładka jest aktywna w UI (dla kart w tle odraczamy ciężkie renderowanie)
         is_active = self.tab.main_window.tabs.currentWidget() == self.tab
         if not is_active:
-            if force_reload:
+            if should_reload:
                 self.tab.needs_follow_refresh = True
             return
 
-        if self.tab.filter_active and self.tab.filter_results is not None:
+        if is_filtered:
             filter_all = self.tab.filter_all_lines
             total_lines = len(filter_all) if filter_all is not None else 0
             last_start = max(0, total_lines - self.tab.window_size_lines)
@@ -767,11 +956,10 @@ class FileController(QObject):
             indexer = self.tab.indexer
             line_count = indexer.line_count if indexer else 0
             last_start = max(0, line_count - self.tab.window_size_lines)
-            force_reload = True
 
         self.tab.ignore_scroll_events = True
         try:
-            self.tab.load_window(at_line=last_start, force_reload=force_reload)
+            self.tab.load_window(at_line=last_start, force_reload=should_reload)
         finally:
             self.tab.ignore_scroll_events = False
 
@@ -782,15 +970,7 @@ class FileController(QObject):
                 self.tab.ignore_scroll_events = False
 
         QTimer.singleShot(0, _scroll_down)
-
-        if self.tab.filter_active and self.tab.filter_results is not None:
-            indexer = self.tab.indexer
-            total_lines = indexer.line_count if indexer else 0
-            status_filter = self.tab.fmt("st_filtered", hits=len(self.tab.filter_results), total=total_lines)
-            status_follow = self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str)
-            self.tab.set_status(f"{status_filter} | {status_follow}")
-        else:
-            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+        self._set_follow_status(mtime_str, ctime_str)
 
     @Slot(object, int, int)
     def on_follow_reindex(self, idx: LineIndexer, new_size: int, new_inode: int) -> None:
@@ -800,7 +980,7 @@ class FileController(QObject):
             except (OSError, RuntimeError):
                 pass
         self.tab.indexer = idx
-        self.tab.last_file_size = new_size
+        self.tab.last_file_size = new_size if idx.is_compressed else idx.size
         if new_inode != 0:
             self.tab.last_file_inode = new_inode
         file_path = self.tab.file_path
@@ -812,6 +992,8 @@ class FileController(QObject):
             except OSError:
                 pass
         self.tab.inc_pending_lines = 0
+        self.tab.inc_filter_dirty_from = None
+        self.tab.follow_idle_polls = 0
         reapplied = self._reset_search_and_filter_after_reindex(saved_line=0)
         if not reapplied:
             last_start = max(0, idx.line_count - self.tab.window_size_lines)
@@ -828,7 +1010,7 @@ class FileController(QObject):
             mtime_str = "?"
         ctime_str = time.strftime("%H:%M:%S")
         if not reapplied:
-            self.tab.set_status(self.tab.t("st_following").format(mtime=mtime_str, ctime=ctime_str))
+            self._set_follow_status(mtime_str, ctime_str)
 
     @Slot(str)
     def on_follow_reindex_failed(self, _err: str) -> None:

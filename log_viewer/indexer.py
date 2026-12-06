@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import array
 import bisect
+import contextlib
+import importlib
 import io
 import itertools
 import multiprocessing
 import multiprocessing.sharedctypes
 import operator
+import os
 import sys
 import threading
 import time
@@ -97,6 +100,19 @@ def _get_readinto(f: Any) -> tuple[bool, Callable[[Any], int]]:
     if hasattr(f, "readinto"):
         return True, f.readinto
     return False, lambda _: 0
+
+
+def _apply_nocache_hint(fd: int) -> None:
+    """Ustawia na macOS wskazówkę F_NOCACHE na deskryptorze, ograniczając nieświeże buforowanie UBC."""
+    if sys.platform == "darwin":
+        try:
+            fcntl_mod = importlib.import_module("fcntl")
+            f_nocache = getattr(fcntl_mod, "F_NOCACHE", None)
+            fcntl_fn = getattr(fcntl_mod, "fcntl", None)
+            if isinstance(f_nocache, int) and callable(fcntl_fn):
+                fcntl_fn(fd, f_nocache, 1)
+        except (ImportError, OSError):
+            pass
 
 
 def _collect_chunk_index_entries(
@@ -256,6 +272,8 @@ class LineIndexer:
         self.size: int = 0
         self.line_count: int = 0
         self.has_trailing_newline: bool = True
+        self.last_update_bytes_read: int = 0
+        self.last_update_tail_modified: bool = False
         self._offsets: array.array[int] = array.array("Q", [0])
         self._lines: array.array[int] = array.array("Q", [0])
         self._progress_cb = progress_cb
@@ -322,6 +340,44 @@ class LineIndexer:
                     pass
                 self._file_cache = None
             self._cursor_pos = None
+
+    def invalidate_file_cache(self) -> None:
+        """Zamyka podtrzymywany uchwyt pliku i czyści kursor (zwolnienie bufora i blokady uchwytu)."""
+        self.close()
+
+    def probe_stat(self, refresh_dir: bool = False) -> os.stat_result:
+        """Pobiera aktualne metadane pliku z rewalidacją cache'u systemów sieciowych (NFS/SMB).
+
+        Dla plików nieskompresowanych zamyka bezczynny `_file_cache` na wszystkich platformach:
+        - na POSIX (macOS/Linux) sprowadza licznik otwarć vnode'a do zera i wykonuje cykl
+          Close-to-Open (`os.open` -> `os.fstat` -> `os.close`), omijając `acregmax` klienta NFS,
+        - na Windows zwalnia uchwyt bez `FILE_SHARE_DELETE` (brak `WinError 32` przy rotacji)
+          oraz dzierżawę SMB2, a następnie wywołuje `Path.stat()`.
+        """
+        if not self.is_compressed:
+            self.invalidate_file_cache()
+
+        if self.is_compressed or os.name == "nt":
+            return self.path.stat()
+
+        if refresh_dir:
+            try:
+                dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+        try:
+            fd = os.open(str(self.path), os.O_RDONLY)
+        except (PermissionError, IsADirectoryError):
+            return self.path.stat()
+
+        try:
+            _apply_nocache_hint(fd)
+            return os.fstat(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def _get_file(self) -> typing.IO[bytes]:
         if self._file_cache is None:
@@ -614,7 +670,14 @@ class LineIndexer:
         self.line_count = line_num + new_lines
         self._last_indexed_offset = last_indexed_offset
         self.size = old_size + bytes_read
+        self.last_update_bytes_read = bytes_read
+        self.last_update_tail_modified = bytes_read > 0 and not had_trailing_nl
         return new_lines
+
+    def _reset_last_update_metrics(self) -> None:
+        """Zeruje metryki ostatniego wywołania `update_from`."""
+        self.last_update_bytes_read = 0
+        self.last_update_tail_modified = False
 
     def _prepare_incremental_state(self, new_size: int) -> tuple[int, int, int, int, bool, int] | None:
         """Zwraca spójny stan początkowy do przyrostowego indeksowania pod blokadą _file_lock."""
@@ -636,21 +699,22 @@ class LineIndexer:
         use_dedicated_handle: bool = False,
     ) -> int:
         """Inkrementalna aktualizacja indeksu. Dla skompresowanych zwraca 0."""
-        if new_size <= self.size:
-            return 0
-        if self.is_compressed:
+        if new_size <= self.size or self.is_compressed:
+            self._reset_last_update_metrics()
             return 0
 
         if use_dedicated_handle:
             with self._file_lock:
                 state = self._prepare_incremental_state(new_size)
                 if state is None:
+                    self._reset_last_update_metrics()
                     return 0
                 old_size, bytes_to_read, line_num, last_indexed_offset, had_trailing_nl, base_line = state
 
             local_offsets: array.array[int] = array.array("Q")
             local_lines: array.array[int] = array.array("Q")
             with open(str(self.path), "rb", buffering=1024 * 1024) as f:
+                _apply_nocache_hint(f.fileno())
                 bytes_read, total_new_nls, new_last_offset, last_byte, cancelled = self._scan_incremental_handle(
                     f,
                     old_size,
@@ -662,11 +726,14 @@ class LineIndexer:
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                 )
-            if cancelled:
+            if cancelled or bytes_read == 0:
+                with self._file_lock:
+                    self._reset_last_update_metrics()
                 return 0
 
             with self._file_lock:
                 if self.size != old_size:
+                    self._reset_last_update_metrics()
                     return 0
                 if local_offsets:
                     self._offsets.extend(local_offsets)
@@ -684,6 +751,7 @@ class LineIndexer:
         with self._file_lock:
             state = self._prepare_incremental_state(new_size)
             if state is None:
+                self._reset_last_update_metrics()
                 return 0
             old_size, bytes_to_read, line_num, last_indexed_offset, had_trailing_nl, base_line = state
 
@@ -701,7 +769,8 @@ class LineIndexer:
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
-            if cancelled:
+            if cancelled or bytes_read == 0:
+                self._reset_last_update_metrics()
                 return 0
             if local_offsets_sync:
                 self._offsets.extend(local_offsets_sync)
@@ -715,6 +784,22 @@ class LineIndexer:
                 new_last_offset,
                 last_byte,
             )
+
+    def update_from_detailed(
+        self,
+        new_size: int,
+        progress_cb: Callable[[float], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        use_dedicated_handle: bool = False,
+    ) -> tuple[int, int, bool]:
+        """Inkrementalna aktualizacja indeksu zwracająca krotkę (new_lines, bytes_read, tail_line_modified)."""
+        new_lines = self.update_from(
+            new_size,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            use_dedicated_handle=use_dedicated_handle,
+        )
+        return new_lines, self.last_update_bytes_read, self.last_update_tail_modified
 
     @staticmethod
     def _advance_lines(f: typing.IO[bytes], needed: int) -> bool:

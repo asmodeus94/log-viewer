@@ -1096,3 +1096,89 @@ class TestCompressedProgress:
             assert all(b >= a for a, b in zip(progress_values, progress_values[1:], strict=False))
         finally:
             idx.close()
+
+
+class TestProbeStatAndIncompleteLines:
+    """Testy rewalidacji Close-to-Open (probe_stat) oraz dokańczania niepełnych linii."""
+
+    def test_probe_stat_posix_close_to_open_and_windows_release(self, tmp_path: Path):
+        p = tmp_path / "nfs_probe.log"
+        p.write_bytes(b"line 0\nline 1\n")
+        idx = LineIndexer(p)
+        try:
+            # 1. Ścieżka POSIX (macOS/Linux): zamyka _file_cache i wykonuje cykl open -> fstat -> close
+            idx.read_lines(0, 1)
+            cached_posix = idx._file_cache
+            assert cached_posix is not None
+            with (
+                patch.object(indexer_mod.os, "name", "posix"),
+                patch.object(indexer_mod.os, "open", wraps=os.open) as open_spy,
+                patch.object(indexer_mod.os, "fstat", wraps=os.fstat) as fstat_spy,
+                patch.object(indexer_mod.os, "close", wraps=os.close) as close_spy,
+            ):
+                st = idx.probe_stat(refresh_dir=True)
+                assert st.st_size == p.stat().st_size
+                assert cached_posix.closed
+                assert idx._file_cache is None
+                assert open_spy.call_count >= 1
+                assert fstat_spy.call_count == 1
+                assert close_spy.call_count >= 1
+
+            # 2. Ścieżka Windows: zwalnia _file_cache (brak blokady WinError 32), wywołuje Path.stat() bez os.open
+            idx.read_lines(0, 1)
+            cached_nt = idx._file_cache
+            assert cached_nt is not None
+            with (
+                patch.object(indexer_mod.os, "name", "nt"),
+                patch.object(indexer_mod.os, "open", wraps=os.open) as open_spy_nt,
+            ):
+                st_nt = idx.probe_stat(refresh_dir=True)
+                assert st_nt.st_size == p.stat().st_size
+                assert cached_nt.closed
+                assert idx._file_cache is None
+                assert open_spy_nt.call_count == 0
+        finally:
+            idx.close()
+
+    def test_update_from_detailed_incomplete_line_completion(self, tmp_path: Path):
+        p = tmp_path / "incomplete_tail.log"
+        p.write_bytes(b"line 0\npartial ")
+        idx = LineIndexer(p)
+        try:
+            assert idx.line_count == 2
+            assert idx.has_trailing_newline is False
+            assert idx.read_lines(1, 1) == [(1, "partial ")]
+
+            # Dopisanie środka tej samej linii (nadal bez \n)
+            with open(p, "ab") as f:
+                f.write(b"middle ")
+            new_lines_1, bytes_1, tail_mod_1 = idx.update_from_detailed(p.stat().st_size, use_dedicated_handle=True)
+            assert new_lines_1 == 0
+            assert bytes_1 == len(b"middle ")
+            assert tail_mod_1 is True
+            assert idx.line_count == 2
+            assert idx.has_trailing_newline is False
+
+            # Dopisanie zakończenia linii ze znakiem \n
+            with open(p, "ab") as f:
+                f.write(b"end\n")
+            new_lines_2, bytes_2, tail_mod_2 = idx.update_from_detailed(p.stat().st_size, use_dedicated_handle=True)
+            assert new_lines_2 == 0
+            assert bytes_2 == len(b"end\n")
+            assert tail_mod_2 is True
+            assert idx.line_count == 2
+            assert idx.has_trailing_newline is True
+
+            idx.invalidate_file_cache()
+            assert idx.read_lines(1, 1) == [(1, "partial middle end")]
+
+            # Dopisanie pełnej nowej linii po zakończonej linii
+            with open(p, "ab") as f:
+                f.write(b"line 2\n")
+            new_lines_3, bytes_3, tail_mod_3 = idx.update_from_detailed(p.stat().st_size, use_dedicated_handle=True)
+            assert new_lines_3 == 1
+            assert bytes_3 == len(b"line 2\n")
+            assert tail_mod_3 is False
+            assert idx.line_count == 3
+        finally:
+            idx.close()

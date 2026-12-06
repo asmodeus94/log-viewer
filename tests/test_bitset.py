@@ -480,3 +480,34 @@ def test_bitset_first_last_set_index():
     bs.update_indices([5, 500, 999])
     assert bs.first_set_index() == 5
     assert bs.last_set_index() == 999
+
+
+def test_bitset_clear_from_and_same_size_context_refresh():
+    bs = Bitset(200)
+    bs.update_indices([0, 63, 64, 65, 130, 199])
+    assert len(bs) == 6
+
+    # Zerowanie poza rozmiarem nic nie zmienia
+    bs.clear_from(200)
+    assert list(bs) == [0, 63, 64, 65, 130, 199]
+
+    # Zerowanie od bitu 65 zachowuje bity 0, 63, 64
+    bs.clear_from(65)
+    assert list(bs) == [0, 63, 64]
+    assert len(bs) == 3
+
+    # Weryfikacja expand_context_incremental przy niezmienionym rozmiarze i context_after=0
+    target = Bitset(200)
+    bs.expand_context_incremental(target, from_line=0, context_after=0)
+    assert len(target) == 3
+
+    bs.clear_from(64)
+    assert list(bs) == [0, 63]
+    bs.expand_context_incremental(target, from_line=64, context_after=0)
+    assert list(target) == [0, 63]
+    assert len(target) == 2
+
+    # Zerowanie od 0 czyści cały bitset
+    bs.clear_from(0)
+    assert list(bs) == []
+    assert len(bs) == 0

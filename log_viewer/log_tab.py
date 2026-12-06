@@ -193,9 +193,13 @@ class LogTab(QWidget):
         self.follow_reindex_inode: int = 0
         self.reindex_saved_line: int = 0
         self.inc_pending_lines: int = 0
+        self.inc_filter_dirty_from: int | None = None
         self.inc_new_total_lines: int = 0
         self.inc_mtime_str: str = ""
         self.inc_ctime_str: str = ""
+        self.follow_last_mtime_str: str = ""
+        self.follow_last_ctime_str: str = ""
+        self.follow_idle_polls: int = 0
         self.inc_filter_thread: QThread | None = None
         self.inc_filter_worker: IncrementalFilterWorker | None = None
         self.inc_index_thread: QThread | None = None
@@ -203,6 +207,7 @@ class LogTab(QWidget):
         self.inc_index_mtime_str: str = ""
         self.inc_index_ctime_str: str = ""
         self.inc_index_expected_indexer: LineIndexer | None = None
+        self.inc_index_is_follow_poll: bool = False
 
         # QThread workers (per-tab)
         self.indexer_thread: QThread | None = None

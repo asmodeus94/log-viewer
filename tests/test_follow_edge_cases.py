@@ -403,3 +403,134 @@ def test_async_incremental_prevents_duplicate_and_cancels_on_truncate(tmp_path):
     finally:
         gate.set()
         _cleanup_window(window)
+
+
+def test_follow_incomplete_line_completion_updates_view_and_filter(tmp_path: Path):
+    """Dokończenie niepełnej linii bez zmiany liczby linii (new_lines == 0) musi aktualizować widok i filtr (także negację)."""
+    _ = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    cfg = UserConfig(config_path=str(tmp_path / "follow_incomplete.json"))
+    window = LogViewerWindow(config=cfg)
+
+    tf_path = tmp_path / "follow_incomplete.log"
+    tf_path.write_bytes(b"Line 0 - init\nLine 1 - start ")
+    file_path = str(tf_path)
+
+    try:
+        with (
+            patch.object(QtWidgets.QMessageBox, "information"),
+            patch.object(QtWidgets.QMessageBox, "warning"),
+            patch.object(QtWidgets.QMessageBox, "critical"),
+            patch.object(QtWidgets.QMessageBox, "question"),
+        ):
+            tab, indexer = _setup_tab_with_manual_indexer(window, file_path)
+            tab.follow_active = True
+            assert "Line 1 - start " in tab.text.toPlainText()
+
+            # 1. Bez filtra: dokończenie linii 1 słowem SECRET_TAIL i znakiem \n (new_lines == 0, tail_modified == True)
+            with open(file_path, "ab") as f:
+                f.write(b"SECRET_TAIL\n")
+            tab.file_controller._check_for_updates_once()
+            _pump_events(iterations=30, sleep_sec=0.01)
+
+            assert indexer.line_count == 2
+            assert "Line 1 - start SECRET_TAIL" in tab.text.toPlainText()
+
+            # 2. Z aktywnym filtrem na "SECRET_TAIL": dopisz niepełną linię 2, a potem dokończ ją słowem SECRET_TAIL
+            window.filter_entry.setText("SECRET_TAIL")
+            window.cmd_apply_filter()
+            _pump_events(iterations=40, sleep_sec=0.01)
+            assert tab.filter_results is not None
+            assert list(tab.filter_results) == [1]
+
+            with open(file_path, "ab") as f:
+                f.write(b"Line 2 - pending ")
+            tab.file_controller._check_for_updates_once()
+            _pump_events(iterations=40, sleep_sec=0.01)
+            assert list(tab.filter_results) == [1]
+
+            with open(file_path, "ab") as f:
+                f.write(b"SECRET_TAIL\n")
+            tab.file_controller._check_for_updates_once()
+            _pump_events(iterations=50, sleep_sec=0.01)
+            assert list(tab.filter_results) == [1, 2]
+            assert "Line 2 - pending SECRET_TAIL" in tab.text.toPlainText()
+
+            # 3. Filtr z negacją na "FORBIDDEN": niepełna linia 3 najpierw pasuje, a po dopisaniu FORBIDDEN wypada z wyników
+            window.filter_entry.setText("FORBIDDEN")
+            window.filter_negate_cb.setChecked(True)
+            window.cmd_apply_filter()
+            _pump_events(iterations=40, sleep_sec=0.01)
+            assert tab.filter_results is not None
+            assert list(tab.filter_results) == [0, 1, 2]
+
+            with open(file_path, "ab") as f:
+                f.write(b"Line 3 - clean ")
+            tab.file_controller._check_for_updates_once()
+            _pump_events(iterations=50, sleep_sec=0.01)
+            assert list(tab.filter_results) == [0, 1, 2, 3]
+
+            with open(file_path, "ab") as f:
+                f.write(b"FORBIDDEN\n")
+            tab.file_controller._check_for_updates_once()
+            _pump_events(iterations=50, sleep_sec=0.01)
+            assert list(tab.filter_results) == [0, 1, 2]
+            assert "Line 3 - clean FORBIDDEN" not in tab.text.toPlainText()
+    finally:
+        _cleanup_window(window)
+
+
+def test_follow_poll_async_detects_rotation_and_estale(tmp_path: Path, qtbot):
+    """Asynchroniczny follow_poll wykrywa zmianę inode i ponawia próbę po błędzie ESTALE na NFS."""
+    import errno
+
+    _ = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    cfg = UserConfig(config_path=str(tmp_path / "follow_estale.json"))
+    window = LogViewerWindow(config=cfg)
+
+    tf_path = tmp_path / "follow_estale.log"
+    tf_path.write_bytes(b"old 0\nold 1\n")
+    file_path = str(tf_path)
+
+    try:
+        tab, indexer = _setup_tab_with_manual_indexer(window, file_path)
+        real_stat = tf_path.stat()
+        tab.last_file_inode = real_stat.st_ino
+        tab.follow_active = True
+
+        rotated_stat = os.stat_result(
+            (
+                real_stat.st_mode,
+                real_stat.st_ino + 99999,
+                real_stat.st_dev,
+                real_stat.st_nlink,
+                real_stat.st_uid,
+                real_stat.st_gid,
+                real_stat.st_size,
+                real_stat.st_atime,
+                real_stat.st_mtime,
+                real_stat.st_ctime,
+            )
+        )
+        estale_code = 116
+        call_counter = {"n": 0}
+
+        def fake_probe_stat(*_args, **_kwargs):
+            call_counter["n"] += 1
+            if call_counter["n"] == 1:
+                raise OSError(estale_code, "Stale NFS file handle")
+            return rotated_stat
+
+        file_ctrl: FileController = tab.file_controller
+        with (
+            patch.object(errno, "ESTALE", estale_code, create=True),
+            patch.object(indexer, "probe_stat", side_effect=fake_probe_stat),
+            patch.object(file_ctrl, "start_follow_reindex") as reindex_mock,
+            patch("log_viewer.controllers.tab_file_controller.QTimer.singleShot"),
+        ):
+            file_ctrl.follow_poll()
+            qtbot.waitUntil(lambda: tab.inc_index_worker is None and reindex_mock.call_count == 1, timeout=5000)
+
+        assert call_counter["n"] == 2
+        reindex_mock.assert_called_once_with(real_stat.st_size, real_stat.st_ino + 99999)
+    finally:
+        _cleanup_window(window)
