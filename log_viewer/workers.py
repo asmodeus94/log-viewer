@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import bisect
+import errno
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -70,15 +71,29 @@ class IndexerWorker(QObject):
 
 
 class IncrementalIndexWorker(QObject):
-    """Worker wykonujący przyrostową aktualizację LineIndexer w tle bez blokowania wątku GUI."""
+    """Worker wykonujący sondowanie metadanych (Close-to-Open) i przyrostową aktualizację LineIndexer w tle."""
 
-    finished = Signal(int, int)  # (new_lines, new_size)
+    finished = Signal(int, int)  # (new_lines, new_size) — kompatybilność wsteczna
+    poll_finished = Signal(object)  # (new_lines, bytes_read, tail_mod, idx_size, obs_size, inode, mtime, reindex)
     error = Signal(str)
 
-    def __init__(self, indexer: LineIndexer, target_size: int) -> None:
+    def __init__(
+        self,
+        indexer: LineIndexer,
+        target_size: int | None = None,
+        *,
+        probe_mode: bool = False,
+        last_inode: int = 0,
+        last_observed_size: int = 0,
+        refresh_dir: bool = False,
+    ) -> None:
         super().__init__()
         self._indexer = indexer
         self._target_size = target_size
+        self._probe_mode = probe_mode
+        self._last_inode = last_inode
+        self._last_observed_size = last_observed_size
+        self._refresh_dir = refresh_dir
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -88,17 +103,92 @@ class IncrementalIndexWorker(QObject):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
+    def _probe_with_estale_retry(self) -> tuple[int, int, float, bool]:
+        """Pobiera (size, inode, mtime, estale_unresolved) z ponowieniem przy Stale NFS File Handle."""
+        estale_code = getattr(errno, "ESTALE", -1)
+        try:
+            st = self._indexer.probe_stat(refresh_dir=self._refresh_dir)
+            return st.st_size, st.st_ino, float(st.st_mtime), False
+        except OSError as exc:
+            if estale_code != -1 and exc.errno == estale_code:
+                self._indexer.invalidate_file_cache()
+                try:
+                    st = self._indexer.probe_stat(refresh_dir=True)
+                    return st.st_size, st.st_ino, float(st.st_mtime), False
+                except OSError:
+                    if self._indexer.path.is_file():
+                        return 0, 0, 0.0, True
+                    raise
+            raise
+
     @Slot()
     def run(self) -> None:
         try:
-            new_lines = self._indexer.update_from(
-                self._target_size,
+            if self._cancel_event.is_set():
+                self.error.emit("cancelled")
+                return
+
+            if self._probe_mode:
+                obs_size, current_inode, mtime_sec, force_reindex = self._probe_with_estale_retry()
+                if self._cancel_event.is_set():
+                    self.error.emit("cancelled")
+                    return
+
+                if force_reindex:
+                    self.poll_finished.emit((0, 0, False, self._indexer.size, obs_size, current_inode, mtime_sec, True))
+                    self.finished.emit(0, self._indexer.size)
+                    return
+
+                inode_changed = self._last_inode != 0 and current_inode != self._last_inode
+                baseline_size = self._last_observed_size if self._indexer.is_compressed else self._indexer.size
+                truncated = obs_size < baseline_size
+                if inode_changed or truncated:
+                    self.poll_finished.emit((0, 0, False, self._indexer.size, obs_size, current_inode, mtime_sec, True))
+                    self.finished.emit(0, self._indexer.size)
+                    return
+
+                new_lines = 0
+                bytes_read = 0
+                tail_modified = False
+                if not self._indexer.is_compressed and obs_size > self._indexer.size:
+                    new_lines, bytes_read, tail_modified = self._indexer.update_from_detailed(
+                        obs_size,
+                        cancel_event=self._cancel_event,
+                        use_dedicated_handle=True,
+                    )
+                    if self._cancel_event.is_set():
+                        self.error.emit("cancelled")
+                        return
+                    if bytes_read > 0:
+                        self._indexer.invalidate_file_cache()
+
+                self.poll_finished.emit(
+                    (
+                        new_lines,
+                        bytes_read,
+                        tail_modified,
+                        self._indexer.size,
+                        obs_size,
+                        current_inode,
+                        mtime_sec,
+                        False,
+                    )
+                )
+                self.finished.emit(new_lines, self._indexer.size)
+                return
+
+            target = self._target_size if self._target_size is not None else self._indexer.size
+            new_lines, bytes_read, tail_modified = self._indexer.update_from_detailed(
+                target,
                 cancel_event=self._cancel_event,
                 use_dedicated_handle=True,
             )
             if self._cancel_event.is_set():
                 self.error.emit("cancelled")
                 return
+            if bytes_read > 0 and not self._indexer.is_compressed:
+                self._indexer.invalidate_file_cache()
+            self.poll_finished.emit((new_lines, bytes_read, tail_modified, self._indexer.size, target, 0, 0.0, False))
             self.finished.emit(new_lines, self._indexer.size)
         except BaseException as e:
             self.error.emit(str(e))
@@ -602,11 +692,26 @@ class IncrementalFilterWorker(QObject):
         if self._cancel_event.is_set():
             return
 
-        res_tuple: tuple[int, array.array[int], int]
-        if len(results_array) > 0:
-            results_bitset = Bitset.from_indices(results_array, self._end_line)
-            res_tuple = results_bitset.to_raw()
-        else:
-            res_tuple = (self._end_line, array.array("Q"), 0)
+        start_line = max(0, self._start_line)
+        base_word = start_line >> 6
+        end_words = (self._end_line + 63) >> 6 if self._end_line > 0 else 0
+        tail_word_count = max(0, end_words - base_word)
+        tail_words = array.array("Q", [0] * tail_word_count)
+        hit_count = 0
+        for line_no in results_array:
+            if start_line <= line_no < self._end_line:
+                w_idx = (line_no >> 6) - base_word
+                bit_mask = 1 << (line_no & 63)
+                if not (tail_words[w_idx] & bit_mask):
+                    tail_words[w_idx] |= bit_mask
+                    hit_count += 1
+
+        res_tuple: tuple[int, array.array[int], int, int, int] = (
+            self._end_line,
+            tail_words,
+            hit_count,
+            base_word,
+            start_line,
+        )
 
         self.finished.emit(res_tuple)

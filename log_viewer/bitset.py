@@ -88,6 +88,31 @@ class Bitset(Sequence[int]):
         self._total_count = counts.pop()
         self._counts = counts
 
+    def clear_from(self, start_bit: int) -> None:
+        """Zeruje wszystkie bity od indeksu `start_bit` (włącznie) do końca bitsetu w czasie O(ogon)."""
+        if start_bit >= self._size or self._num_words == 0:
+            return
+        if start_bit <= 0:
+            self._words = array.array("Q", [0] * self._num_words)
+            self._counts = None
+            self._total_count = 0
+            return
+
+        start_word = start_bit >> 6
+        bit_offset = start_bit & 63
+        words = self._words
+        if bit_offset > 0:
+            words[start_word] &= (1 << bit_offset) - 1
+            clear_start = start_word + 1
+        else:
+            clear_start = start_word
+
+        if clear_start < self._num_words:
+            words[clear_start : self._num_words] = array.array("Q", itertools.repeat(0, self._num_words - clear_start))
+
+        self._counts = None
+        self._total_count = -1
+
     def resize(self, new_size: int) -> None:
         if new_size <= self._size:
             return
@@ -422,6 +447,7 @@ class Bitset(Sequence[int]):
             for i in range(start_word, self._num_words):
                 target._words[i] = self._words[i]
             target._counts = None
+            target._total_count = -1
             return
 
         words = self._words
